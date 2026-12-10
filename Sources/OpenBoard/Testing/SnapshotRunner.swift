@@ -40,7 +40,11 @@ enum SnapshotRunner {
                 SnapshotPage(name: "labels", destination: destination, tab: .labels),
                 SnapshotPage(name: "modules", destination: destination, tab: .modules),
                 SnapshotPage(name: "search", destination: destination, searches: true),
+                SnapshotPage(name: "whiteboard", destination: destination, tab: .whiteboard),
             ]
+        }
+        if model.projects.count > 1 {
+            pages.append(SnapshotPage(name: "whiteboard-empty", destination: .project(model.projects[1].id), tab: .whiteboard))
         }
 
         for page in pages {
@@ -74,6 +78,8 @@ enum SnapshotRunner {
         await checkReturnCreates(model: model, window: window)
         await captureLivePreview(model: model, window: window, output: output)
         await checkOpenInSheet(model: model, window: window, output: output)
+        await checkWhiteboard(model: model, window: window, output: output)
+        await checkBrainstormAndTidyUp(model: model, window: window, output: output)
 
         if let project = model.projects.first {
             model.destination = .project(project.id)
@@ -523,6 +529,414 @@ enum SnapshotRunner {
         model.restoreTask(shown)
         log("ARCHIVE restore -> back on the board \(model.tasks.contains { $0.id == shown.id })")
         model.deleteTask(shown)
+    }
+
+    /// The whiteboard: ⌘5, zoom limits, ⇧⌘0, ⌘0, each board's own place, an agent's note showing within
+    /// 2 seconds without moving the view, and the clash message. Logs `BOARD` lines and saves
+    /// `whiteboard-selected-*.png` and `whiteboard-message-*.png`.
+    private static func checkWhiteboard(model: AppModel, window: NSWindow, output: URL) async {
+        guard model.projects.count > 1 else { return }
+        let web = model.projects[0], other = model.projects[1]
+        model.destination = .project(web.id)
+        model.projectTab = .workItems
+        window.makeFirstResponder(nil)
+        try? await Task.sleep(for: .milliseconds(400))
+        press("5", .command)
+        try? await Task.sleep(for: .milliseconds(900))
+        log("BOARD ⌘5 -> tab \(model.projectTab.title), items \(model.boardItems.count)")
+        guard let canvas = model.boardEditor.canvas else {
+            log("BOARD no canvas")
+            return
+        }
+        func zoom() -> String { String(format: "%.2f", canvas.scrollView.magnification) }
+
+        canvas.zoom(to: 0.01)
+        try? await Task.sleep(for: .milliseconds(500))
+        log("BOARD zoom to 1% -> \(zoom()) (limit 0.10)")
+        canvas.zoom(to: 10)
+        try? await Task.sleep(for: .milliseconds(500))
+        log("BOARD zoom to 1000% -> \(zoom()) (limit 4.00)")
+        press("-", .command)
+        try? await Task.sleep(for: .milliseconds(500))
+        log("BOARD ⌘- -> \(zoom())")
+        // A real ⇧⌘0 on a US keyboard types ")" on key code 29. The window offers it to its views
+        // before the menu, as AppKit does with a real key press.
+        if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+                                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                        context: nil, characters: ")", charactersIgnoringModifiers: ")", isARepeat: false,
+                                        keyCode: 29) {
+            let handled = window.performKeyEquivalent(with: event) || (NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false)
+            log("KEY ⇧⌘0 (key code 29): handled \(handled)")
+        }
+        try? await Task.sleep(for: .milliseconds(600))
+        let fit = canvas.viewport
+        log(String(format: "BOARD ⇧⌘0 -> %@, zoom %.2f centre %.0f,%.0f", model.destination == .home ? "went home (wrong)" : "stayed",
+                   fit.zoom, fit.centerX, fit.centerY))
+        model.destination = .project(web.id)
+        try? await Task.sleep(for: .milliseconds(600))
+        guard let canvas = model.boardEditor.canvas else { return }
+
+        // Each board keeps its own place.
+        canvas.setViewport(BoardViewport(centerX: 300, centerY: 120, zoom: 1.5))
+        canvas.zoomSettled()
+        try? await Task.sleep(for: .milliseconds(900))
+        model.destination = .project(other.id)
+        try? await Task.sleep(for: .milliseconds(700))
+        model.destination = .project(web.id)
+        try? await Task.sleep(for: .milliseconds(900))
+        if let back = model.boardEditor.canvas?.viewport {
+            log(String(format: "BOARD place after switching projects -> zoom %.2f centre %.0f,%.0f (set 1.50 300,120)",
+                       back.zoom, back.centerX, back.centerY))
+        }
+        guard let canvas = model.boardEditor.canvas else { return }
+
+        // Select a note and photograph the selection and the dock.
+        if let note = model.boardItems.first(where: { $0.kind == .note }) {
+            canvas.setViewport(BoardViewport(centerX: 380, centerY: 160, zoom: 1))
+            canvas.zoomSettled()
+            canvas.setSelection([note.id])
+            canvas.publishSelectionFrame()
+            for (mode, appearance) in modes {
+                NSApp.appearance = NSAppearance(named: appearance)
+                try? await Task.sleep(for: .milliseconds(900))
+                capture(window, to: output.appending(path: "whiteboard-selected-\(mode).png"))
+            }
+            NSApp.appearance = NSAppearance(named: .aqua)
+            canvas.setSelection([])
+            canvas.publishSelectionFrame()
+        }
+
+        // An agent adds a note: it shows within 2 seconds, and the view stays where it was.
+        let before = canvas.viewport
+        let cli = Bundle.main.bundleURL.appending(path: "Contents/Helpers/openboard")
+        func agent(_ arguments: [String]) -> Int32 {
+            let process = Process()
+            process.executableURL = cli
+            process.arguments = ["--store", model.storePath] + arguments
+            process.standardOutput = FileHandle.nullDevice
+            do {
+                try process.run()
+                process.waitUntilExit()
+                return process.terminationStatus
+            } catch {
+                log("BOARD could not run \(cli.path): \(error.localizedDescription)")
+                return -1
+            }
+        }
+        let added = agent(["board", "add", web.key, "note", "--text", "Added by an agent", "--x", "220", "--y", "200",
+                           "--width", "160", "--height", "120", "--color", "green"])
+        let clock = Date()
+        var shown: BoardItem?
+        while Date().timeIntervalSince(clock) < 3 {
+            shown = model.boardItems.first { $0.text == "Added by an agent" }
+            if shown != nil { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        let after = canvas.viewport
+        log(String(format: "BOARD agent add exit %d -> shown %@ after %.1fs, ring %@, view moved %@", added,
+                   shown == nil ? "no" : "yes", Date().timeIntervalSince(clock),
+                   shown.map { model.boardChangedElsewhere.contains($0.id) ? "yes" : "no" } ?? "-",
+                   abs(after.centerX - before.centerX) + abs(after.centerY - before.centerY) + abs(after.zoom - before.zoom) > 0.5
+                       ? "yes" : "no"))
+
+        // A clash: the agent edits the note first, then the app saves with the old version.
+        if let note = shown {
+            _ = agent(["board", "edit", web.key, note.id, "--version", "\(note.version)", "--text", "Edited by the agent"])
+            _ = model.updateBoardItems([BoardItemChange(item: note, text: "Edited in the app", color: nil, shape: nil)])
+            try? await Task.sleep(for: .milliseconds(400))
+            let now = model.boardItems.first { $0.id == note.id }?.text ?? "gone"
+            log("BOARD clash -> message \"\(model.boardMessage?.text ?? "none")\", board shows \"\(now)\"")
+            for (mode, appearance) in modes {
+                NSApp.appearance = NSAppearance(named: appearance)
+                try? await Task.sleep(for: .milliseconds(700))
+                capture(window, to: output.appending(path: "whiteboard-message-\(mode).png"))
+            }
+            NSApp.appearance = NSAppearance(named: .aqua)
+            model.removeBoardItems([note.id])
+        }
+
+        press("0", .command)
+        try? await Task.sleep(for: .milliseconds(400))
+        log("BOARD ⌘0 -> \(model.destination == .home ? "home" : "not home")")
+    }
+
+    /// Brainstorm mode and Tidy Up, driven by real key events. Logs `BOARD PASS` or `BOARD FAIL` lines and
+    /// saves `whiteboard-brainstorm-*.png`, `whiteboard-tidy-before-*.png` and `whiteboard-tidy-after-*.png`.
+    private static func checkBrainstormAndTidyUp(model: AppModel, window: NSWindow, output: URL) async {
+        guard let web = model.projects.first else { return }
+        func verdict(_ name: String, _ passed: Bool, _ detail: String) {
+            log("BOARD \(passed ? "PASS" : "FAIL") \(name): \(detail)")
+        }
+        func saved() -> [BoardItem] { (try? model.store.boardItems(projectId: model.boardProjectID ?? web.id)) ?? [] }
+        func stored(_ id: String) -> BoardItem? { saved().first { $0.id == id } }
+        func pause(_ milliseconds: Int) async { try? await Task.sleep(for: .milliseconds(milliseconds)) }
+        func note(_ text: String, _ x: Int64, _ y: Int64) -> NewBoardItem {
+            NewBoardItem(refName: nil, kind: .note, x: x, y: y, width: 160, height: 120, text: text, color: "blue",
+                         shape: "", points: [], from: nil, to: nil)
+        }
+        func shoot(_ name: String) async {
+            for (mode, appearance) in modes {
+                NSApp.appearance = NSAppearance(named: appearance)
+                await pause(800)
+                capture(window, to: output.appending(path: "\(name)-\(mode).png"))
+            }
+            NSApp.appearance = NSAppearance(named: .aqua)
+        }
+
+        model.destination = .project(web.id)
+        model.projectTab = .whiteboard
+        await pause(900)
+        guard let canvas = model.boardEditor.canvas else {
+            verdict("brainstorm", false, "no canvas")
+            return
+        }
+        func typing() -> BoardTextView? { canvas.editing?.view }
+
+        // 1. ⌘. with nothing chosen: a new note in the middle takes the typing. Esc stops typing and
+        //    removes the empty note. Esc again leaves (TC-25).
+        canvas.setViewport(BoardViewport(centerX: 3_200, centerY: 3_150, zoom: 1))
+        canvas.zoomSettled()
+        canvas.setSelection([])
+        window.makeFirstResponder(canvas.document)
+        let countBefore = saved().count
+        var handler = sendKey(window, code: 47, ".", .command)
+        await pause(500)
+        let middleNote = canvas.editing.flatMap { stored($0.id) }
+        let entered = model.isBrainstorming && middleNote != nil
+        _ = sendKey(window, code: 53, "\u{1b}")
+        await pause(200)
+        let removedEmpty = saved().count == countBefore && canvas.editing == nil && model.isBrainstorming
+        _ = sendKey(window, code: 53, "\u{1b}")
+        await pause(500)
+        verdict("enter and leave (TC-25)", entered && removedEmpty && !model.isBrainstorming,
+                "⌘. went to \(handler), brainstorming after ⌘. \(entered), empty note gone after Esc \(removedEmpty), "
+                    + "left after second Esc \(!model.isBrainstorming)")
+
+        // 2. A chosen note takes the typing at the end of its words. "Book venue" has no parent, so Return
+        //    acts like Tab: it saves and adds a card 48 points right, joined by a curve, in one add call.
+        //    Shift-Return breaks the line. Tab adds a card 48 points right of that one. Esc on the empty new
+        //    card removes it and its curve (TC-26, TC-27, mind map rules).
+        guard let first = model.addBoardItems([note("Book venue", 3_000, 3_000)])?.first else {
+            verdict("brainstorm keys", false, "could not add a note")
+            return
+        }
+        canvas.syncFromModel()
+        canvas.setSelection([first.id])
+        handler = sendKey(window, code: 47, ".", .command)
+        await pause(500)
+        let caretAtEnd = typing().map { $0.selectedRange().location == ($0.string as NSString).length } ?? false
+        verdict("chosen note takes typing at its end (G15)", canvas.editing?.id == first.id && caretAtEnd,
+                "typing in the chosen note \(canvas.editing?.id == first.id), caret at end \(caretAtEnd), ⌘. went to \(handler)")
+        typing()?.insertText(" today", replacementRange: typing()?.selectedRange() ?? NSRange())
+        var adds = model.boardAddCount
+        _ = sendKey(window, code: 36, "\r")
+        await pause(400)
+        let below = canvas.editing.flatMap { stored($0.id) }
+        let firstSaved = stored(first.id)
+        let gapBelow = below.flatMap { card in firstSaved.map { card.x - ($0.x + $0.width) } } ?? -1
+        let firstCurve = saved().first { $0.kind == .arrow && $0.fromId == first.id && $0.toId == below?.id }
+        verdict("Return on a card with no parent adds a child to the right (TC-26)",
+                below != nil && gapBelow == 48 && firstSaved?.text == "Book venue today"
+                    && model.boardAddCount - adds == 1 && firstCurve?.shape == "curve",
+                "words saved \"\(firstSaved?.text ?? "-")\", new card at \(below.map { "\($0.x),\($0.y)" } ?? "none"), "
+                    + "gap \(gapBelow) (want 48), curve \(firstCurve?.shape ?? "none"), add calls \(model.boardAddCount - adds)")
+        guard let second = below else { return }
+        typing()?.insertText("Launch party", replacementRange: typing()?.selectedRange() ?? NSRange())
+        _ = sendKey(window, code: 36, "\r", .shift)
+        typing()?.insertText("Friday 6pm", replacementRange: typing()?.selectedRange() ?? NSRange())
+        await pause(100)
+        let stillInSecond = canvas.editing?.id == second.id && (typing()?.string.contains("\n") ?? false)
+        adds = model.boardAddCount
+        _ = sendKey(window, code: 48, "\t")
+        await pause(400)
+        let right = canvas.editing.flatMap { stored($0.id) }
+        let secondSaved = stored(second.id)
+        let arrow = saved().first { $0.kind == .arrow && $0.fromId == second.id && $0.toId == right?.id }
+        let gapRight = right.flatMap { card in secondSaved.map { card.x - ($0.x + $0.width) } } ?? -1
+        verdict("Shift-Return and Tab (TC-27)",
+                stillInSecond && secondSaved?.text == "Launch party\nFriday 6pm" && gapRight == 48
+                    && arrow?.shape == "curve" && model.boardAddCount - adds == 1,
+                "line break kept \(secondSaved?.text.contains("\n") ?? false), new card gap \(gapRight) (want 48), "
+                    + "curve saved \(arrow?.shape == "curve"), add calls for card and curve \(model.boardAddCount - adds)")
+        await shoot("whiteboard-brainstorm")
+        let countWithEmpty = saved().count
+        _ = sendKey(window, code: 53, "\u{1b}")
+        await pause(300)
+        let emptyGone = right.map { stored($0.id) == nil } ?? false
+        let arrowGone = arrow.map { stored($0.id) == nil } ?? false
+        verdict("empty new card goes with its curve (AC 8)", emptyGone && arrowGone && saved().count == countWithEmpty - 2,
+                "note gone \(emptyGone), arrow gone \(arrowGone), items \(countWithEmpty) -> \(saved().count)")
+        _ = sendKey(window, code: 53, "\u{1b}")
+        await pause(500)
+
+        // 3. ⌘. while typing leaves brainstorm and keeps the words: the menu item wins over the text
+        //    view's Cancel (TC-36, edge case 5).
+        canvas.setSelection([first.id])
+        _ = sendKey(window, code: 47, ".", .command)
+        await pause(500)
+        typing()?.insertText(" again", replacementRange: typing()?.selectedRange() ?? NSRange())
+        let wasTyping = canvas.editing?.id == first.id
+        handler = sendKey(window, code: 47, ".", .command)
+        await pause(500)
+        verdict("⌘. while typing leaves (TC-36)",
+                wasTyping && handler == "menu" && !model.isBrainstorming && stored(first.id)?.text == "Book venue today again",
+                "typing first \(wasTyping), ⌘. went to \(handler), brainstorming \(model.isBrainstorming), "
+                    + "words \"\(stored(first.id)?.text ?? "-")\"")
+
+        // 4. Outside brainstorm, Tab moves the choice and adds nothing (TC-36, G18). "Book venue" now has
+        //    a child, so the first Tab stops on its fold toggle, as on any button (Shield F2).
+        canvas.setSelection([first.id])
+        window.makeFirstResponder(canvas.document)
+        let countBeforeTab = saved().count
+        _ = sendKey(window, code: 48, "\t")
+        await pause(200)
+        let onToggle = canvas.focusedToggle == first.id && canvas.selection == [first.id]
+        _ = sendKey(window, code: 48, "\t")
+        await pause(200)
+        verdict("Tab outside brainstorm moves the choice", saved().count == countBeforeTab && onToggle
+                    && canvas.focusedToggle == nil && !canvas.selection.contains(first.id),
+                "items \(countBeforeTab) -> \(saved().count), first Tab on the toggle \(onToggle), "
+                    + "then choice moved \(!canvas.selection.contains(first.id))")
+        model.removeBoardItems([first.id, second.id])
+
+        // 5. A board at 799 items refuses Tab, which needs a note and an arrow (TC-28). Then ⌃1 changes
+        //    project, which ends brainstorm first and saves the words (edge case 3).
+        if let full = try? model.store.createProject(name: "Full board") {
+            model.reload()
+            var made = 0
+            while made < 799 {
+                let batch = (made..<min(made + 50, 799)).map { index in
+                    note("Idea \(index)", Int64(index % 40) * 200, Int64(index / 40) * 160)
+                }
+                _ = try? model.store.addBoardItems(projectId: full.id, items: batch)
+                made += batch.count
+            }
+            model.destination = .project(full.id)
+            model.projectTab = .whiteboard
+            await pause(1_500)
+            if let canvas = model.boardEditor.canvas, let target = model.boardItems.first(where: { $0.text == "Idea 0" }) {
+                canvas.setViewport(BoardViewport(centerX: 80, centerY: 60, zoom: 1))
+                canvas.setSelection([target.id])
+                _ = sendKey(window, code: 47, ".", .command)
+                await pause(500)
+                typing()?.insertText(" plus", replacementRange: typing()?.selectedRange() ?? NSRange())
+                adds = model.boardAddCount
+                _ = sendKey(window, code: 48, "\t")
+                await pause(400)
+                let count = (try? model.store.boardItems(projectId: full.id).count) ?? -1
+                verdict("full board refuses Tab (TC-28)",
+                        count == 799 && model.boardMessage?.text == AppModel.boardFullMessage && canvas.editing?.id == target.id,
+                        "items \(count) (want 799), message \"\(model.boardMessage?.text ?? "none")\", "
+                            + "still typing in the note \(canvas.editing?.id == target.id), add calls \(model.boardAddCount - adds)")
+                typing()?.insertText(" more", replacementRange: typing()?.selectedRange() ?? NSRange())
+                if let index = model.projects.firstIndex(where: { $0.id == web.id }), index < 9 {
+                    press("\(index + 1)", .control)
+                    await pause(700)
+                    let words = (try? model.store.boardItems(projectId: full.id))?.first { $0.id == target.id }?.text ?? "-"
+                    verdict("⌃\(index + 1) ends brainstorm first (edge case 3)",
+                            !model.isBrainstorming && model.destination == .project(web.id) && words == "Idea 0 plus more",
+                            "brainstorming \(model.isBrainstorming), on the first project \(model.destination == .project(web.id)), "
+                                + "words \"\(words)\"")
+                }
+            } else {
+                verdict("full board refuses Tab (TC-28)", false, "the full board did not open")
+            }
+            try? model.store.deleteProject(id: full.id)
+            model.reload()
+        }
+
+        // 6. Tidy Up: greyed out for one note, or one note and a section (TC-30). Seven scattered notes
+        //    make 3 columns 24 points apart from the old top-left, each at its cell's top-left (TC-29).
+        model.destination = .project(web.id)
+        model.projectTab = .whiteboard
+        await pause(900)
+        guard let canvas = model.boardEditor.canvas else { return }
+        let jitter: [Int64] = [40, 310, 0, 520, 150, 260, 90]
+        let scattered = (0..<7).map { note("Step \($0 + 1)", 6_000 + jitter[$0], 6_000 + Int64($0) * 200) }
+        let section = NewBoardItem(refName: nil, kind: .section, x: 5_500, y: 5_800, width: 300, height: 200, text: "Ideas",
+                                   color: "white", shape: "", points: [], from: nil, to: nil)
+        guard let steps = model.addBoardItems(scattered), let box = model.addBoardItems([section])?.first else { return }
+        let joined = model.addBoardItems([NewBoardItem(refName: nil, kind: .arrow, x: 0, y: 0, width: 0, height: 0, text: "",
+                                                       color: "ink", shape: "", points: [], from: steps[0].id, to: steps[1].id)])
+        canvas.syncFromModel()
+        canvas.setSelection([steps[0].id])
+        let oneGreyed = !model.canTidyUpBoard
+        canvas.setSelection([steps[0].id, box.id])
+        verdict("Tidy Up greyed out (TC-30)", oneGreyed && !model.canTidyUpBoard,
+                "one note greyed \(oneGreyed), one note and a section greyed \(!model.canTidyUpBoard)")
+        canvas.setViewport(BoardViewport(centerX: 6_250, centerY: 6_650, zoom: 0.55))
+        canvas.zoomSettled()
+        canvas.setSelection(Set(steps.map(\.id) + [box.id]))
+        canvas.publishSelectionFrame()
+        model.boardMessage = nil
+        await shoot("whiteboard-tidy-before")
+        press("t", [.control, .option])
+        await pause(900)
+        let left = steps.map(\.x).min() ?? 0
+        var misplaced: [String] = []
+        for (index, step) in steps.enumerated() {
+            let want = (left + Int64(index % 3) * 184, 6_000 + Int64(index / 3) * 144)
+            let now = stored(step.id)
+            if now?.x != want.0 || now?.y != want.1 { misplaced.append("\(step.text) at \(now?.x ?? 0),\(now?.y ?? 0) want \(want.0),\(want.1)") }
+        }
+        let sectionStayed = stored(box.id).map { $0.x == box.x && $0.y == box.y } ?? false
+        verdict("Tidy Up 7 notes (TC-29)", misplaced.isEmpty && sectionStayed,
+                misplaced.isEmpty ? "3 columns, 24 points apart from \(left),6000, section stayed \(sectionStayed)"
+                    : misplaced.joined(separator: "; "))
+        canvas.setViewport(BoardViewport(centerX: 6_250, centerY: 6_300, zoom: 0.8))
+        canvas.zoomSettled()
+        canvas.publishSelectionFrame()
+        await shoot("whiteboard-tidy-after")
+        model.removeBoardItems(steps.map(\.id) + [box.id] + (joined?.map(\.id) ?? []))
+
+        // 7. A clash moves nothing: the engine moves "Step 2" 40 points right before the save. The second
+        //    Tidy Up then makes 2 columns (TC-37).
+        let trio = (0..<3).map { note("Step \($0 + 1)", 8_000 + [0, 300, 120][$0], 8_000 + Int64($0) * 220) }
+        guard let three = model.addBoardItems(trio) else { return }
+        canvas.syncFromModel()
+        canvas.setSelection(Set(three.map(\.id)))
+        _ = try? model.store.updateBoardItems(changes: [BoardItemChange(moving: three[1],
+                                                                        to: CGPoint(x: Double(three[1].x + 40), y: Double(three[1].y)))])
+        let beforeClash = three.compactMap { stored($0.id) }.map { "\($0.x),\($0.y)" }
+        press("t", [.control, .option])
+        await pause(500)
+        let afterClash = three.compactMap { stored($0.id) }.map { "\($0.x),\($0.y)" }
+        verdict("Tidy Up clash moves nothing (TC-37)",
+                beforeClash == afterClash && model.boardMessage?.text == AppModel.boardClashMessage,
+                "places \(beforeClash) -> \(afterClash), message \"\(model.boardMessage?.text ?? "none")\"")
+        await pause(400)
+        press("t", [.control, .option])
+        await pause(900)
+        let now = three.compactMap { stored($0.id) }
+        let trioLeft = min(three[0].x, three[1].x + 40, three[2].x)
+        let wanted = (0..<3).map { "\(trioLeft + Int64($0 % 2) * 184),\(8_000 + Int64($0 / 2) * 144)" }
+        verdict("second Tidy Up makes 2 columns (TC-37)", now.map { "\($0.x),\($0.y)" } == wanted,
+                "places \(now.map { "\($0.x),\($0.y)" }) want \(wanted)")
+        model.removeBoardItems(three.map(\.id))
+        model.boardMessage = nil
+    }
+
+    /// Sends a key press in the order AppKit uses: the window's views get key equivalents first, then the
+    /// main menu, then the focused view. Returns who took it: "view", "menu" or "keyDown".
+    @discardableResult
+    static func sendKey(_ window: NSWindow, code: UInt16, _ characters: String, _ modifiers: NSEvent.ModifierFlags = []) -> String {
+        guard let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: false, keyCode: code
+        ) else { return "none" }
+        if modifiers.contains(.command) || modifiers.contains(.control) {
+            func update(_ menu: NSMenu) {
+                menu.delegate?.menuNeedsUpdate?(menu)
+                menu.update()
+                for item in menu.items { if let submenu = item.submenu { update(submenu) } }
+            }
+            NSApp.mainMenu.map(update)
+            if window.performKeyEquivalent(with: event) { return "view" }
+            if NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return "menu" }
+        }
+        window.sendEvent(event)
+        return "keyDown"
     }
 
     /// Width of the sidebar, or 0 when it is hidden.

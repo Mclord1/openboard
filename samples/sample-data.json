@@ -1,6 +1,6 @@
 {
   "format": "openboard",
-  "version": 7,
+  "version": 9,
   "exported_at": 1795042800000,
   "projects": [
     {
@@ -1540,5 +1540,164 @@
       "sort_order": 1
     }
   ],
-  "history": []
+  "history": [],
+  "board_items": [
+    {
+      "id": "board-web-week",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "section",
+      "x": -40,
+      "y": -60,
+      "width": 760,
+      "height": 440,
+      "text": "Launch week",
+      "color": "blue",
+      "shape": "",
+      "points": [],
+      "from_id": null,
+      "to_id": null,
+      "z": 0,
+      "version": 1
+    },
+    {
+      "id": "board-web-post",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "note",
+      "x": 0,
+      "y": 0,
+      "width": 160,
+      "height": 120,
+      "text": "Write the launch post",
+      "color": "yellow",
+      "shape": "",
+      "points": [],
+      "from_id": null,
+      "to_id": null,
+      "z": 0,
+      "version": 1
+    },
+    {
+      "id": "board-web-news",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "note",
+      "x": 224,
+      "y": 0,
+      "width": 160,
+      "height": 120,
+      "text": "Send it to the newsletter",
+      "color": "pink",
+      "shape": "",
+      "points": [],
+      "from_id": null,
+      "to_id": null,
+      "z": 1,
+      "version": 1
+    },
+    {
+      "id": "board-web-live",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "shape",
+      "x": 448,
+      "y": 0,
+      "width": 160,
+      "height": 120,
+      "text": "Go live",
+      "color": "green",
+      "shape": "rounded",
+      "points": [],
+      "from_id": null,
+      "to_id": null,
+      "z": 2,
+      "version": 1
+    },
+    {
+      "id": "board-web-aim",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "text",
+      "x": 0,
+      "y": 200,
+      "width": 200,
+      "height": 40,
+      "text": "Aim for Friday",
+      "color": "ink",
+      "shape": "",
+      "points": [],
+      "from_id": null,
+      "to_id": null,
+      "z": 3,
+      "version": 1
+    },
+    {
+      "id": "board-web-sketch",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "pen",
+      "x": 224,
+      "y": 180,
+      "width": 160,
+      "height": 60,
+      "text": "",
+      "color": "red",
+      "shape": "",
+      "points": [
+        [
+          0,
+          40
+        ],
+        [
+          40,
+          10
+        ],
+        [
+          80,
+          50
+        ],
+        [
+          120,
+          20
+        ],
+        [
+          160,
+          30
+        ]
+      ],
+      "from_id": null,
+      "to_id": null,
+      "z": 4,
+      "version": 1
+    },
+    {
+      "id": "board-web-then",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "arrow",
+      "x": 0,
+      "y": 0,
+      "width": 0,
+      "height": 0,
+      "text": "then",
+      "color": "ink",
+      "shape": "",
+      "points": [],
+      "from_id": "board-web-post",
+      "to_id": "board-web-news",
+      "z": 5,
+      "version": 1
+    },
+    {
+      "id": "board-web-last",
+      "project_id": "9ac2bd8f-6243-56a7-8500-843c00800509",
+      "kind": "arrow",
+      "x": 0,
+      "y": 0,
+      "width": 0,
+      "height": 0,
+      "text": "",
+      "color": "ink",
+      "shape": "",
+      "points": [],
+      "from_id": "board-web-news",
+      "to_id": "board-web-live",
+      "z": 6,
+      "version": 1
+    }
+  ]
 }

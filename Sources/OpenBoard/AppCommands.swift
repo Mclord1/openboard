@@ -18,6 +18,30 @@ struct AppCommands: Commands {
         model?.spaceProject != nil
     }
 
+    /// The whiteboard tab is on screen.
+    private var onBoard: Bool {
+        guard let model, model.selectedProject != nil else { return false }
+        return model.projectTab == .whiteboard
+    }
+
+    /// The board, not a text field, has the keyboard. Only then do plain keys pick tools or remove items.
+    private var boardHasKeys: Bool {
+        onBoard && (model?.boardEditor.canvasHasFocus ?? false)
+    }
+
+    private var hasBoardSelection: Bool {
+        onBoard && !(model?.boardSelection.isEmpty ?? true)
+    }
+
+    private var canvas: BoardCanvas? {
+        model?.boardEditor.canvas
+    }
+
+    /// A plain-key shortcut that is live only while the board has the keyboard.
+    private func boardKey(_ key: KeyEquivalent, _ modifiers: EventModifiers = []) -> KeyboardShortcut? {
+        boardHasKeys ? KeyboardShortcut(key, modifiers: modifiers) : nil
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Work Item…") { model?.beginNewTask() }
@@ -119,6 +143,63 @@ struct AppCommands: Commands {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(model == nil)
             Divider()
+            Button("Zoom In") { canvas?.zoom(by: 1) }
+                .keyboardShortcut("+")
+                .disabled(!onBoard)
+            Button("Zoom Out") { canvas?.zoom(by: -1) }
+                .keyboardShortcut("-")
+                .disabled(!onBoard)
+            Button("Zoom to Fit") { canvas?.zoomToFit() }
+                .keyboardShortcut("0", modifiers: [.command, .shift])
+                .disabled(!onBoard)
+            Divider()
+            // A menu item, so ⌘. reaches it before a text field takes it as Cancel (Design Brief G17).
+            Button(model?.isBrainstorming == true ? "Leave Brainstorm" : "Brainstorm") { model?.toggleBrainstorm() }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!(model?.isBrainstorming ?? false) && !(model?.canBrainstorm ?? false))
+            Divider()
+        }
+
+        CommandMenu("Whiteboard") {
+            ForEach(BoardTool.allCases, id: \.self) { tool in
+                Button(tool.title) { canvas?.choose(tool) }
+                    .keyboardShortcut(boardKey(KeyEquivalent(tool.key)))
+                    .disabled(!onBoard)
+            }
+            Divider()
+            Button("Duplicate") { canvas?.duplicateSelection() }
+                .keyboardShortcut("d")
+                .disabled(!hasBoardSelection)
+            Button("Bring to Front") { canvas?.restackSelection(toFront: true) }
+                .keyboardShortcut("]", modifiers: [.command, .option])
+                .disabled(model?.boardSelection.count != 1 || !onBoard)
+            Button("Send to Back") { canvas?.restackSelection(toFront: false) }
+                .keyboardShortcut("[", modifiers: [.command, .option])
+                .disabled(model?.boardSelection.count != 1 || !onBoard)
+            Divider()
+            Button("Select All Items") { canvas?.selectAll() }
+                .keyboardShortcut(boardKey("a", .command))
+                .disabled(!onBoard)
+            Button("Select Next Item") { canvas?.selectNext(1) }
+                .keyboardShortcut(boardKey(.tab))
+                .disabled(!onBoard)
+            Button("Select Previous Item") { canvas?.selectNext(-1) }
+                .keyboardShortcut(boardKey(.tab, .shift))
+                .disabled(!onBoard)
+            Divider()
+            // ⌘/ works while typing too, so it is not a plain board key (OB-WB-12-FE AC 26).
+            Button(model?.boardEditor.branchCollapsed == true ? "Expand Branch" : "Collapse Branch") {
+                canvas?.toggleBranch()
+            }
+            .keyboardShortcut("/", modifiers: .command)
+            .disabled(!onBoard || model?.boardEditor.branchCollapsed == nil)
+            Button("Tidy Up") { canvas?.tidyUp() }
+                .keyboardShortcut("t", modifiers: [.control, .option])
+                .disabled(!(model?.canTidyUpBoard ?? false))
+            Divider()
+            Button("Remove") { canvas?.removeSelection() }
+                .keyboardShortcut(boardKey(.delete))
+                .disabled(!hasBoardSelection)
         }
 
         CommandMenu("Task") {

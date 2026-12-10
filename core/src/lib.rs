@@ -9,6 +9,7 @@ pub mod previous;
 mod search;
 mod store;
 mod transfer;
+mod whiteboard;
 
 pub use error::CoreError;
 pub use model::{
@@ -18,6 +19,10 @@ pub use model::{
 pub use search::SearchResults;
 pub use store::ProjectStore;
 pub use transfer::{ImportMode, ImportSummary};
+pub use whiteboard::{
+    BoardBox, BoardItem, BoardItemChange, BoardItemKind, BoardPoint, BoardTones, BranchTone, CardLook, MapCard,
+    MapLink, MapLook, MapParent, MapPlace, NewBoardItem,
+};
 
 /// The `openboard` command, for the app's executable when it starts under that name.
 #[uniffi::export]

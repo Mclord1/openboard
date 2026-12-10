@@ -49,6 +49,17 @@ struct SpaceTheme: Equatable {
         )
     }
 
+    /// How strongly the gradient tints the page behind the content. The whiteboard reads this too, to
+    /// keep its lines readable on the tinted board.
+    static func washStrength(intensity: Double, dark: Bool) -> Double {
+        intensity * (dark ? 0.55 : 0.7) * 0.22
+    }
+
+    /// How strong the grain is. It darkens a light page and lightens a dark one.
+    static func grainOpacity(grain: Double, dark: Bool, wash: Bool) -> Double {
+        grain * (dark ? 0.08 : 0.14) * (wash ? 0.5 : 1)
+    }
+
     /// The theme colors, or the project color when none are set.
     static func colors(of project: Project) -> [Color] {
         let colors = project.themeColors.compactMap(HSB.init(hex:)).map(\.color)
@@ -161,7 +172,7 @@ struct ThemeBackground: View, Animatable {
         // Intensity is how solid the sidebar is: at 0 the desktop shows through the sidebar material
         // with only a light tint; at 100 it is an opaque base with the full gradient over it.
         let strength = isWash
-            ? shown.intensity * (isDark ? 0.55 : 0.7) * 0.22
+            ? SpaceTheme.washStrength(intensity: shown.intensity, dark: isDark)
             : (0.25 + 0.55 * shown.intensity) * (isDark ? 0.8 : 1)
         ZStack {
             if !isWash {
@@ -174,7 +185,7 @@ struct ThemeBackground: View, Animatable {
                 Grain.image
                     .resizable(resizingMode: .tile)
                     .blendMode(isDark ? .plusLighter : .multiply)
-                    .opacity(shown.grain * (isDark ? 0.08 : 0.14) * (isWash ? 0.5 : 1))
+                    .opacity(SpaceTheme.grainOpacity(grain: shown.grain, dark: isDark, wash: isWash))
             }
         }
         .allowsHitTesting(false)

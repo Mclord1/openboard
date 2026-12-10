@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::error::CoreError;
 use crate::model::{Lane, Module, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
 use crate::store::ProjectStore;
+use crate::whiteboard::{self, BoardItem, BoardItemChange, BoardItemKind, BoardPoint, NewBoardItem};
 
 const AGENTS_MD: &str = include_str!("../../AGENTS.md");
 /// Where the guide ends in `AGENTS.md`; what follows is for people and agents changing OpenBoard's code.
@@ -31,7 +32,8 @@ pub struct Tool {
 }
 
 /// The tools MCP clients see. Deleting is left out on purpose: agents archive, which the user can undo
-/// in the app. The command has `delete` with `--yes`.
+/// in the app. The command has `delete` with `--yes`. Removing whiteboard items is left out the same
+/// way: the command has `board remove` with `--yes`.
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "list_projects",
@@ -128,9 +130,118 @@ pub const TOOLS: &[Tool] = &[
         description: "Bring an archived work item back to the board, in the lane it left.",
         schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
     },
+    Tool {
+        name: "list_board",
+        description: "List every item on a project's whiteboard, back to front, with its id and version.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": { "project": { "type": "string", "description": "Project key, like WEB" } },
+                "required": ["project"]
+            })
+        },
+    },
+    Tool {
+        name: "add_board_items",
+        description: "Add up to 50 items to a project's whiteboard, all or none. Arrows may join items in the same call by their ref. Read the board first: adds have no version, so sending the same add twice makes two copies.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "items": {
+                        "type": "array",
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": { "type": "string", "description": "Short name other items in this call can point at" },
+                                "kind": { "type": "string", "enum": ["note", "shape", "text", "section", "arrow", "pen"] },
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "width": { "type": "integer", "description": "24 to 4,000, or to 20,000 for a section. Not for arrows." },
+                                "height": { "type": "integer", "description": "24 to 4,000, or to 20,000 for a section. Not for arrows." },
+                                "text": { "type": "string", "description": "Words, a section title, or an arrow label" },
+                                "color": {
+                                    "type": "string",
+                                    "enum": ["yellow", "peach", "pink", "green", "blue", "purple", "white", "ink", "red"],
+                                    "description": "Notes, shapes and sections take yellow to white. Text, arrows and pen lines take ink, red, blue, green or purple."
+                                },
+                                "shape": {
+                                    "type": "string",
+                                    "enum": ["box", "rounded", "circle", "diamond", "curve"],
+                                    "description": "Shapes take box, rounded, circle or diamond. Arrows take no shape (straight, with a head) or curve (a mind map link with no head). Other kinds take none."
+                                },
+                                "collapsed": { "type": "boolean", "description": "Notes only: hide the mind map cards under this one" },
+                                "points": {
+                                    "type": "array",
+                                    "description": "Pen lines only: 2 to 4,000 [x, y] pairs inside the line's box",
+                                    "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+                                },
+                                "from": { "type": "string", "description": "Arrow start: an item id or a ref" },
+                                "to": { "type": "string", "description": "Arrow end: an item id or a ref" }
+                            },
+                            "required": ["kind"]
+                        }
+                    }
+                },
+                "required": ["project", "items"]
+            })
+        },
+    },
+    Tool {
+        name: "update_board_items",
+        description: "Change up to 50 whiteboard items, all or none. Each needs the version you last read; a newer saved version refuses the whole call. Only the fields given change.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "items": {
+                        "type": "array",
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "version": { "type": "integer" },
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "width": { "type": "integer" },
+                                "height": { "type": "integer" },
+                                "text": { "type": "string" },
+                                "color": { "type": "string" },
+                                "shape": { "type": "string", "description": "Shapes: box, rounded, circle or diamond. Arrows: empty or curve." },
+                                "collapsed": { "type": "boolean", "description": "Notes only: hide the mind map cards under this one" },
+                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } }
+                            },
+                            "required": ["id", "version"]
+                        }
+                    }
+                },
+                "required": ["project", "items"]
+            })
+        },
+    },
+    Tool {
+        name: "restack_board_item",
+        description: "Move one whiteboard item in the stack. Index 0 is the back. Sections stay behind other items.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "index": { "type": "integer" }
+                },
+                "required": ["id", "version", "index"]
+            })
+        },
+    },
 ];
 
-/// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
+/// Runs one tool. `delete_task` and `remove_board_items` are here too, for the command; MCP clients
+/// don't see them.
 pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value, CoreError> {
     let args = Args(args.as_object().cloned().unwrap_or_default());
     match tool {
@@ -143,6 +254,11 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "archive_task" => archive_task(store, &args),
         "restore_task" => restore_task(store, &args),
         "delete_task" => delete_task(store, &args),
+        "list_board" => list_board(store, &args),
+        "add_board_items" => add_board_items(store, &args),
+        "update_board_items" => update_board_items(store, &args),
+        "restack_board_item" => restack_board_item(store, &args),
+        "remove_board_items" => remove_board_items(store, &args),
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
 }
@@ -519,6 +635,326 @@ fn delete_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     Ok(json!({ "deleted": id }))
 }
 
+// MARK: Whiteboard
+
+/// The most items one agent call may add or change. The app has no such cap, so it can move a section
+/// holding many items in one step.
+const MAX_BOARD_BATCH: usize = 50;
+const BOARD_USAGE: &str = "board <PROJECT> | board add <PROJECT> <KIND> [--text …] [--x …] [--y …] [--width …] [--height …] \
+     [--color …] | board add <PROJECT> --items '<JSON>' | board edit <PROJECT> <ID> --version <N> [--text …] … | \
+     board edit <PROJECT> --items '<JSON>' | board restack <ID> <INDEX> --version <N> | board remove <PROJECT> <ID>… --yes";
+
+fn board_item_json(item: &BoardItem) -> Value {
+    let mut value = json!({ "id": item.id, "kind": item.kind.as_str() });
+    if item.kind != BoardItemKind::Arrow {
+        value["x"] = json!(item.x);
+        value["y"] = json!(item.y);
+        value["width"] = json!(item.width);
+        value["height"] = json!(item.height);
+    }
+    if item.kind != BoardItemKind::Pen {
+        value["text"] = json!(item.text);
+    }
+    value["color"] = json!(item.color);
+    match item.kind {
+        BoardItemKind::Shape => value["shape"] = json!(item.shape),
+        BoardItemKind::Pen => value["points"] = json!(item.points),
+        BoardItemKind::Arrow => {
+            value["from"] = json!(item.from_id);
+            value["to"] = json!(item.to_id);
+            value["shape"] = json!(item.shape);
+        }
+        BoardItemKind::Note => value["collapsed"] = json!(item.collapsed),
+        _ => {}
+    }
+    value["z"] = json!(item.z);
+    value["version"] = json!(item.version);
+    value
+}
+
+fn board_json(items: &[BoardItem]) -> Value {
+    json!(items.iter().map(board_item_json).collect::<Vec<_>>())
+}
+
+/// The `items` list of a board call: a JSON array, or a string holding one (from `--items`).
+fn board_batch(args: &Args) -> Result<Vec<Map<String, Value>>, CoreError> {
+    let not_a_list = || CoreError::invalid("'items' must be a JSON array of items, like [{\"kind\": \"note\", …}].");
+    let items = match args.0.get("items") {
+        None => return Err(CoreError::invalid("'items' is required.")),
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(text)) => match serde_json::from_str(text) {
+            Ok(Value::Array(items)) => items,
+            _ => return Err(not_a_list()),
+        },
+        Some(_) => return Err(not_a_list()),
+    };
+    if items.is_empty() {
+        return Err(CoreError::invalid("'items' needs at least one item."));
+    }
+    if items.len() > MAX_BOARD_BATCH {
+        return Err(CoreError::invalid("Send at most 50 items in one call."));
+    }
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::Object(item) => Ok(item),
+            _ => Err(CoreError::invalid("Each item must be a JSON object.")),
+        })
+        .collect()
+}
+
+/// A whole number. A decimal like 12.5, or anything else, gets the rule's own message.
+fn whole(item: &Map<String, Value>, key: &str, message: &str) -> Result<Option<i64>, CoreError> {
+    match item.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_i64().map(Some).ok_or_else(|| CoreError::invalid(message)),
+        Some(Value::String(text)) => text.trim().parse().map(Some).map_err(|_| CoreError::invalid(message)),
+        Some(_) => Err(CoreError::invalid(message)),
+    }
+}
+
+/// True or false, as JSON or as the words "true" and "false" (from `--collapsed`).
+fn flag(item: &Map<String, Value>, key: &str) -> Result<Option<bool>, CoreError> {
+    match item.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(Value::String(text)) => match text.trim().to_lowercase().as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(CoreError::invalid(format!("'{key}' must be true or false."))),
+        },
+        Some(_) => Err(CoreError::invalid(format!("'{key}' must be true or false."))),
+    }
+}
+
+fn words(item: &Map<String, Value>, key: &str) -> Result<Option<String>, CoreError> {
+    match item.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(CoreError::invalid(format!("'{key}' must be text."))),
+    }
+}
+
+/// Pen points: `[[x, y], …]` of whole numbers, as JSON or a string holding it (from `--points`).
+fn board_points(item: &Map<String, Value>) -> Result<Option<Vec<BoardPoint>>, CoreError> {
+    let bad = || CoreError::invalid("Points must be pairs of whole numbers, like [[0, 0], [10, 4]].");
+    let value = match item.get("points") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(text)) => serde_json::from_str(text).map_err(|_| bad())?,
+        Some(value) => value.clone(),
+    };
+    serde_json::from_value::<Vec<(i64, i64)>>(value)
+        .map(|pairs| Some(pairs.into_iter().map(BoardPoint::from).collect()))
+        .map_err(|_| bad())
+}
+
+fn list_board(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let project = project_by_key(store, &args.required("project")?)?;
+    Ok(board_json(&store.board_items(project.id)?))
+}
+
+fn add_board_items(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let project = project_by_key(store, &args.required("project")?)?;
+    let mut new = Vec::new();
+    for item in board_batch(args)? {
+        let named = words(&item, "kind")?.unwrap_or_default().trim().to_lowercase();
+        let kind = BoardItemKind::parse(&named).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "'{named}' is not a board item kind. Use one of: note, shape, text, section, arrow, pen."
+            ))
+        })?;
+        let size_message =
+            if kind == BoardItemKind::Section { whiteboard::BAD_SECTION_SIZE } else { whiteboard::BAD_SIZE };
+        let width = whole(&item, "width", size_message)?;
+        let height = whole(&item, "height", size_message)?;
+        let (width, height) = match (kind, width, height) {
+            (BoardItemKind::Arrow, width, height) => (width.unwrap_or(0), height.unwrap_or(0)),
+            (_, Some(width), Some(height)) => (width, height),
+            _ => return Err(CoreError::invalid("Width and height are required for every kind except arrow.")),
+        };
+        new.push(NewBoardItem {
+            ref_name: words(&item, "ref")?,
+            kind,
+            x: whole(&item, "x", whiteboard::OUT_OF_RANGE)?.unwrap_or(0),
+            y: whole(&item, "y", whiteboard::OUT_OF_RANGE)?.unwrap_or(0),
+            width,
+            height,
+            text: words(&item, "text")?.unwrap_or_default(),
+            color: words(&item, "color")?.unwrap_or_default().to_lowercase(),
+            shape: words(&item, "shape")?.unwrap_or_default().to_lowercase(),
+            points: board_points(&item)?.unwrap_or_default(),
+            from: words(&item, "from")?,
+            to: words(&item, "to")?,
+            collapsed: flag(&item, "collapsed")?.unwrap_or(false),
+        });
+    }
+    let refs: Vec<Option<String>> = new.iter().map(|item| item.ref_name.clone()).collect();
+    let added = store.add_board_items(project.id, new)?;
+    let mut listed = Vec::with_capacity(added.len());
+    for (item, name) in added.iter().zip(refs) {
+        let mut value = board_item_json(item);
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            value["ref"] = json!(name);
+        }
+        listed.push(value);
+    }
+    Ok(json!(listed))
+}
+
+fn update_board_items(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let project = project_by_key(store, &args.required("project")?)?;
+    let items = board_batch(args)?;
+    let on_board: Vec<String> = store.board_items(project.id)?.into_iter().map(|item| item.id).collect();
+    let mut changes = Vec::with_capacity(items.len());
+    for item in items {
+        if ["kind", "from", "to"].iter().any(|key| item.contains_key(*key)) {
+            return Err(CoreError::invalid(
+                "An item's kind and an arrow's ends can't change. Remove it and add a new one.",
+            ));
+        }
+        let need = "Each change needs the item's 'id' and the 'version' you last read.";
+        let id = words(&item, "id")?.filter(|id| !id.trim().is_empty()).ok_or_else(|| CoreError::invalid(need))?;
+        let version =
+            whole(&item, "version", "'version' must be a whole number.")?.ok_or_else(|| CoreError::invalid(need))?;
+        // An id from another board reads as missing.
+        if !on_board.contains(&id) {
+            return Err(CoreError::not_found(&id));
+        }
+        changes.push(BoardItemChange {
+            id,
+            version,
+            x: whole(&item, "x", whiteboard::OUT_OF_RANGE)?,
+            y: whole(&item, "y", whiteboard::OUT_OF_RANGE)?,
+            width: whole(&item, "width", whiteboard::BAD_SIZE)?,
+            height: whole(&item, "height", whiteboard::BAD_SIZE)?,
+            text: words(&item, "text")?,
+            color: words(&item, "color")?.map(|color| color.to_lowercase()),
+            shape: words(&item, "shape")?.map(|shape| shape.to_lowercase()),
+            points: board_points(&item)?,
+            collapsed: flag(&item, "collapsed")?,
+        });
+    }
+    Ok(board_json(&store.update_board_items(changes)?))
+}
+
+fn restack_board_item(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let id = args.required("id")?;
+    let version = whole(&args.0, "version", "'version' must be a whole number.")?
+        .ok_or_else(|| CoreError::invalid("'version' is required: the version you last read."))?;
+    let index = whole(&args.0, "index", "'index' must be a whole number from 0.")?
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or_else(|| CoreError::invalid("'index' must be a whole number from 0."))?;
+    Ok(board_json(&store.restack_board_item(id, version, index)?))
+}
+
+fn remove_board_items(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let project = project_by_key(store, &args.required("project")?)?;
+    let ids = args.list("ids").filter(|ids| !ids.is_empty()).ok_or_else(|| CoreError::invalid("'ids' is required."))?;
+    let on_board: Vec<String> = store.board_items(project.id)?.into_iter().map(|item| item.id).collect();
+    if let Some(missing) = ids.iter().find(|id| !on_board.contains(id)) {
+        return Err(CoreError::not_found(missing));
+    }
+    Ok(json!({ "removed": store.remove_board_items(ids)? }))
+}
+
+/// `openboard board …` as a tool call. A lowercase word after `board` is a sub-command; anything else
+/// is a project key.
+fn parse_board_command(positional: &[String], options: &mut Map<String, Value>) -> Result<Command, CoreError> {
+    let need = |count: usize| -> Result<(), CoreError> {
+        if positional.len() < count {
+            Err(CoreError::invalid(format!("Usage: openboard {BOARD_USAGE}")))
+        } else {
+            Ok(())
+        }
+    };
+    need(1)?;
+    // Moves the given options into one item, for the one-item forms of add and edit.
+    let one_item = |options: &mut Map<String, Value>, item: &mut Map<String, Value>, keys: &[&str]| {
+        for key in keys {
+            if let Some(value) = options.remove(*key) {
+                item.insert((*key).to_string(), value);
+            }
+        }
+    };
+    let mut empty_edit = false;
+    let tool = match positional[0].as_str() {
+        "add" => {
+            need(2)?;
+            options.insert("project".into(), json!(positional[1]));
+            if !options.contains_key("items") {
+                need(3)?;
+                let mut item = Map::new();
+                item.insert("kind".into(), json!(positional[2]));
+                let keys =
+                    ["ref", "x", "y", "width", "height", "text", "color", "shape", "points", "from", "to", "collapsed"];
+                one_item(options, &mut item, &keys);
+                options.insert("items".into(), json!([item]));
+            }
+            "add_board_items"
+        }
+        "edit" => {
+            need(2)?;
+            options.insert("project".into(), json!(positional[1]));
+            if !options.contains_key("items") {
+                need(3)?;
+                let mut item = Map::new();
+                item.insert("id".into(), json!(positional[2]));
+                let keys = ["version", "x", "y", "width", "height", "text", "color", "shape", "points", "collapsed"];
+                one_item(options, &mut item, &keys);
+                // An edit that names no change would only raise the version. Refused below,
+                // after any misspelt option, so the typo gets named first.
+                empty_edit = !keys[1..].iter().any(|key| item.contains_key(*key));
+                options.insert("items".into(), json!([item]));
+            }
+            "update_board_items"
+        }
+        "restack" => {
+            need(3)?;
+            options.insert("id".into(), json!(positional[1]));
+            options.insert("index".into(), json!(positional[2]));
+            "restack_board_item"
+        }
+        "remove" => {
+            need(3)?;
+            if options.remove("yes").is_none() {
+                return Ok(Command::Refused("Removing items needs --yes.".into()));
+            }
+            options.insert("project".into(), json!(positional[1]));
+            options.insert("ids".into(), json!(positional[2..]));
+            "remove_board_items"
+        }
+        "list" => {
+            need(2)?;
+            options.insert("project".into(), json!(positional[1]));
+            "list_board"
+        }
+        key => {
+            options.insert("project".into(), json!(key));
+            "list_board"
+        }
+    };
+    // Anything left over was misspelt or does not belong to this command. Refuse it, so a typo
+    // never passes as a saved change.
+    let allowed: &[&str] = match tool {
+        "add_board_items" | "update_board_items" => &["project", "items"],
+        "remove_board_items" => &["project", "ids"],
+        "restack_board_item" => &["id", "index", "version"],
+        _ => &["project"],
+    };
+    if let Some(unknown) = options.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(CoreError::invalid(format!(
+            "Unknown option --{unknown} for `openboard board {}`. Run `openboard help`.",
+            positional[0]
+        )));
+    }
+    if empty_edit {
+        return Err(CoreError::invalid(
+            "Nothing to change. Give at least one of --x, --y, --width, --height, --text, --color, --shape, --points or --collapsed.",
+        ));
+    }
+    Ok(Command::Tool(tool, Value::Object(std::mem::take(options))))
+}
+
 // MARK: MCP
 
 /// Answers one MCP (JSON-RPC 2.0) message. Notifications get no answer.
@@ -695,6 +1131,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("id".into(), json!(positional[0]));
             "delete_task"
         }
+        "board" => return parse_board_command(&positional, &mut options),
         other => return Err(CoreError::invalid(format!("Unknown command '{other}'. Run `openboard help`."))),
     };
     Ok(Command::Tool(tool, Value::Object(options)))
@@ -936,7 +1373,11 @@ mod tests {
                 "create_task",
                 "update_task",
                 "archive_task",
-                "restore_task"
+                "restore_task",
+                "list_board",
+                "add_board_items",
+                "update_board_items",
+                "restack_board_item"
             ]
         );
 
@@ -965,5 +1406,402 @@ mod tests {
         assert_eq!(bad["result"]["isError"], true);
         let unknown = handle_mcp(&store, &json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
+    }
+    // MARK: Whiteboard (OB-WB-3-BE)
+
+    fn mcp_call(store: &Arc<ProjectStore>, name: &str, arguments: Value) -> (bool, String) {
+        let answer = handle_mcp(
+            store,
+            &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": name, "arguments": arguments } }),
+        )
+        .unwrap();
+        (
+            answer["result"]["isError"].as_bool().unwrap(),
+            answer["result"]["content"][0]["text"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn mcp_lists_board_tools_but_not_removal() {
+        let store = store();
+        let list = handle_mcp(&store, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        let names: Vec<&str> =
+            list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        for tool in ["list_board", "add_board_items", "update_board_items", "restack_board_item"] {
+            assert!(names.contains(&tool), "{tool} is missing");
+        }
+        assert!(!names.iter().any(|name| name.contains("remove") || name.contains("delete")));
+        // Asking for the hidden tool anyway is refused, and nothing goes.
+        let added = run(
+            &store,
+            "add_board_items",
+            json!({ "project": "WEB", "items": [{ "kind": "note", "text": "Book venue", "width": 160, "height": 120 }] }),
+        )
+        .unwrap();
+        let id = added[0]["id"].as_str().unwrap();
+        let (is_error, _) = mcp_call(&store, "remove_board_items", json!({ "project": "WEB", "ids": [id] }));
+        assert!(is_error);
+        assert_eq!(run(&store, "list_board", json!({ "project": "WEB" })).unwrap().as_array().unwrap().len(), 1);
+        // The command can remove it.
+        let removed = run(&store, "remove_board_items", json!({ "project": "WEB", "ids": [id] })).unwrap();
+        assert_eq!(removed["removed"], json!([id]));
+    }
+
+    fn tool_schema(store: &Arc<ProjectStore>, name: &str) -> Value {
+        let list = handle_mcp(store, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        list["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap().clone()
+    }
+
+    #[test]
+    fn the_add_tool_lists_the_curve_shape() {
+        let store = store();
+        let add = tool_schema(&store, "add_board_items");
+        let shape = &add["inputSchema"]["properties"]["items"]["items"]["properties"]["shape"];
+        assert!(shape["enum"].as_array().unwrap().contains(&json!("curve")));
+        assert!(shape["description"].as_str().unwrap().contains("Arrows take no shape"));
+        assert!(guide().contains("`curve`"), "the help names the curve shape");
+        // An agent's curve saves as one, and lists its shape back.
+        let added = run(
+            &store,
+            "add_board_items",
+            json!({ "project": "WEB", "items": [
+                { "ref": "a", "kind": "note", "text": "Keyhub", "width": 160, "height": 120 },
+                { "ref": "b", "kind": "note", "text": "Backend", "x": 208, "width": 120, "height": 40 },
+                { "kind": "arrow", "from": "a", "to": "b", "shape": "Curve" }
+            ] }),
+        )
+        .unwrap();
+        assert_eq!(added[2]["shape"], "curve");
+        assert_eq!(added[0]["collapsed"], false);
+        let error = run(
+            &store,
+            "add_board_items",
+            json!({ "project": "WEB", "items": [{ "kind": "arrow", "from": added[0]["id"], "to": added[1]["id"], "shape": "box" }] }),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), crate::whiteboard::BAD_ARROW_SHAPE);
+    }
+
+    #[test]
+    fn the_edit_tool_takes_collapsed() {
+        let store = store();
+        let edit = tool_schema(&store, "update_board_items");
+        assert_eq!(edit["inputSchema"]["properties"]["items"]["items"]["properties"]["collapsed"]["type"], "boolean");
+        assert!(guide().contains("`collapsed`"), "the help names the collapsed flag");
+        let added = run(
+            &store,
+            "add_board_items",
+            json!({ "project": "WEB", "items": [{ "kind": "note", "text": "Frontend", "width": 160, "height": 120 }] }),
+        )
+        .unwrap();
+        let id = added[0]["id"].clone();
+        let folded = run(
+            &store,
+            "update_board_items",
+            json!({ "project": "WEB", "items": [{ "id": id, "version": 1, "collapsed": true }] }),
+        )
+        .unwrap();
+        assert_eq!((folded[0]["collapsed"].clone(), folded[0]["version"].clone()), (json!(true), json!(2)));
+        // The command sends the flag as words.
+        let Command::Tool(tool, args) =
+            parse_command(&argv(&format!("board|edit|WEB|{}|--version|2|--collapsed|false", id.as_str().unwrap())))
+                .unwrap()
+        else {
+            panic!("expected a tool call")
+        };
+        let open = run(&store, tool, args).unwrap();
+        assert_eq!(open[0]["collapsed"], false);
+        let error = run(
+            &store,
+            "update_board_items",
+            json!({ "project": "WEB", "items": [{ "id": id, "version": 3, "collapsed": "maybe" }] }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("'collapsed' must be true or false"));
+        let section = run(
+            &store,
+            "add_board_items",
+            json!({ "project": "WEB", "items": [{ "kind": "section", "text": "Ideas", "width": 800, "height": 600, "collapsed": true }] }),
+        )
+        .unwrap_err();
+        assert_eq!(section.to_string(), crate::whiteboard::BAD_COLLAPSE);
+    }
+
+    #[test]
+    fn agents_add_items_joined_by_refs() {
+        let store = store();
+        // 40 notes and 10 arrows, the arrows naming notes n1 to n40 by ref.
+        let mut items: Vec<Value> = (1..=40)
+            .map(|n| {
+                json!({ "ref": format!("n{n}"), "kind": "note", "text": format!("Idea {n}"),
+                        "x": n * 200, "y": 0, "width": 160, "height": 120 })
+            })
+            .collect();
+        items.extend(
+            (1..=10).map(|n| json!({ "kind": "arrow", "from": format!("n{n}"), "to": format!("n{}", n + 10) })),
+        );
+        let (is_error, text) = mcp_call(&store, "add_board_items", json!({ "project": "WEB", "items": items }));
+        assert!(!is_error, "{text}");
+        let added: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(added.as_array().unwrap().len(), 50);
+        assert_eq!(added[0]["ref"], "n1");
+        let board = run(&store, "list_board", json!({ "project": "web" })).unwrap();
+        let board = board.as_array().unwrap();
+        assert_eq!(board.len(), 50);
+        assert!(board.iter().all(|item| item["version"] == 1));
+        let id_of = |text: &str| board.iter().find(|item| item["text"] == text).unwrap()["id"].clone();
+        let first_arrow = board.iter().find(|item| item["kind"] == "arrow").unwrap();
+        assert_eq!((first_arrow["from"].clone(), first_arrow["to"].clone()), (id_of("Idea 1"), id_of("Idea 11")));
+        assert!(first_arrow.get("x").is_none(), "arrows have no place: {first_arrow}");
+
+        // An arrow end that is neither a real id nor a ref in the call refuses the whole call.
+        let before = board.len();
+        let result = run(
+            &store,
+            "add_board_items",
+            json!({ "project": "WEB", "items": [
+                { "ref": "a", "kind": "note", "width": 160, "height": 120 },
+                { "kind": "arrow", "from": "a", "to": "nobody" }
+            ] }),
+        );
+        assert!(result.unwrap_err().to_string().contains("An arrow must join two different items"));
+        assert_eq!(run(&store, "list_board", json!({ "project": "WEB" })).unwrap().as_array().unwrap().len(), before);
+    }
+
+    #[test]
+    fn more_than_fifty_items_are_refused() {
+        let store = store();
+        let item = json!({ "kind": "note", "width": 160, "height": 120 });
+        let fifty_one: Vec<Value> = (0..51).map(|_| item.clone()).collect();
+        let error = run(&store, "add_board_items", json!({ "project": "WEB", "items": fifty_one })).unwrap_err();
+        assert_eq!(error.to_string(), "Send at most 50 items in one call.");
+        let fifty: Vec<Value> = (0..50).map(|_| item.clone()).collect();
+        run(&store, "add_board_items", json!({ "project": "WEB", "items": fifty })).unwrap();
+        let empty = run(&store, "add_board_items", json!({ "project": "WEB", "items": [] })).unwrap_err();
+        assert!(empty.to_string().contains("at least one"));
+        let changes: Vec<Value> = (0..51).map(|_| json!({ "id": "x", "version": 1 })).collect();
+        let error = run(&store, "update_board_items", json!({ "project": "WEB", "items": changes })).unwrap_err();
+        assert_eq!(error.to_string(), "Send at most 50 items in one call.");
+    }
+
+    #[test]
+    fn agent_board_values_are_checked_and_clash_plainly() {
+        let store = store();
+        let add = |item: Value| run(&store, "add_board_items", json!({ "project": "WEB", "items": [item] }));
+        // A decimal size gets the size rule, not a parse error.
+        let error = add(json!({ "kind": "note", "width": 12.5, "height": 120 })).unwrap_err();
+        assert_eq!(error.to_string(), crate::whiteboard::BAD_SIZE);
+        let error = add(json!({ "kind": "note", "x": 0.5, "width": 160, "height": 120 })).unwrap_err();
+        assert_eq!(error.to_string(), crate::whiteboard::OUT_OF_RANGE);
+        assert!(add(json!({ "kind": "note" })).unwrap_err().to_string().contains("Width and height are required"));
+        assert!(
+            add(json!({ "kind": "sticker", "width": 160, "height": 120 }))
+                .unwrap_err()
+                .to_string()
+                .contains("not a board item kind")
+        );
+        assert!(
+            add(json!({ "kind": "pen", "width": 50, "height": 50, "points": [[0, 0]] }))
+                .unwrap_err()
+                .to_string()
+                .contains("2 to 4,000 points")
+        );
+        assert!(
+            add(json!({ "kind": "pen", "width": 50, "height": 50, "points": [[0, 0.5], [1, 1]] }))
+                .unwrap_err()
+                .to_string()
+                .contains("pairs of whole numbers")
+        );
+        assert!(
+            add(json!({ "kind": "note", "width": 160, "height": 120, "color": "orange" }))
+                .unwrap_err()
+                .to_string()
+                .contains("'orange' is not a board colour")
+        );
+        assert!(
+            run(&store, "list_board", json!({ "project": "NOPE" })).unwrap_err().to_string().contains("WEB (Website)")
+        );
+
+        // Colour names are not case sensitive, and the defaults fill in.
+        let note =
+            add(json!({ "kind": "note", "text": "Book venue", "width": 160, "height": 120, "color": "Pink" })).unwrap();
+        assert_eq!(note[0]["color"], "pink");
+        let id = note[0]["id"].as_str().unwrap().to_string();
+        let edit = |version: Value, text: &str| {
+            run(
+                &store,
+                "update_board_items",
+                json!({ "project": "WEB", "items": [{ "id": id, "version": version, "text": text }] }),
+            )
+        };
+        let changed = edit(json!(1), "Book venue by Friday").unwrap();
+        assert_eq!(
+            (changed[0]["text"].as_str(), changed[0]["version"].as_i64()),
+            (Some("Book venue by Friday"), Some(2))
+        );
+        let clash = edit(json!(1), "Book the cheap venue").unwrap_err();
+        assert_eq!(clash.to_string(), format!("Item {id} changed since you read it. Read the board again."));
+        assert!(matches!(clash, CoreError::Conflict { version: 2, .. }));
+        assert!(edit(json!("two"), "x").unwrap_err().to_string().contains("'version' must be a whole number"));
+        let error = run(
+            &store,
+            "update_board_items",
+            json!({ "project": "WEB", "items": [{ "id": id, "version": 2, "kind": "shape" }] }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("can't change"));
+
+        // An id from another board reads as missing.
+        let other = store.create_project("Home".into()).unwrap();
+        let other = store.update_project(Project { key: "HOME".into(), ..other }).unwrap();
+        let home = store
+            .add_board_items(
+                other.id,
+                vec![NewBoardItem {
+                    ref_name: None,
+                    kind: BoardItemKind::Note,
+                    x: 0,
+                    y: 0,
+                    width: 160,
+                    height: 120,
+                    text: "Paint the hall".into(),
+                    color: String::new(),
+                    shape: String::new(),
+                    points: Vec::new(),
+                    from: None,
+                    to: None,
+                    collapsed: false,
+                }],
+            )
+            .unwrap();
+        let error = run(
+            &store,
+            "update_board_items",
+            json!({ "project": "WEB", "items": [{ "id": home[0].id, "version": 1, "x": 5 }] }),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::NotFound { .. }));
+        let error = run(&store, "remove_board_items", json!({ "project": "WEB", "ids": [home[0].id] })).unwrap_err();
+        assert!(matches!(error, CoreError::NotFound { .. }));
+
+        // Restack takes the version too.
+        let board = run(&store, "restack_board_item", json!({ "id": id, "version": 2, "index": 0 })).unwrap();
+        assert_eq!(board[0]["version"], 3);
+        assert!(run(&store, "restack_board_item", json!({ "id": id, "version": 3, "index": -1 })).is_err());
+    }
+
+    #[test]
+    fn board_command_lines_become_tool_calls() {
+        assert_eq!(
+            parse_command(&argv("board|WEB")).unwrap(),
+            Command::Tool("list_board", json!({ "project": "WEB" }))
+        );
+        assert_eq!(
+            parse_command(&argv("board|list|WEB")).unwrap(),
+            Command::Tool("list_board", json!({ "project": "WEB" }))
+        );
+        assert_eq!(
+            parse_command(&argv("board|add|WEB|note|--text|Book venue|--x|-40|--y|0|--width|160|--height|120"))
+                .unwrap(),
+            Command::Tool(
+                "add_board_items",
+                json!({ "project": "WEB", "items": [
+                    { "kind": "note", "text": "Book venue", "x": "-40", "y": "0", "width": "160", "height": "120" }
+                ] })
+            )
+        );
+        assert_eq!(
+            parse_command(&argv("board|add|WEB|--items|[{\"kind\":\"note\"}]")).unwrap(),
+            Command::Tool("add_board_items", json!({ "project": "WEB", "items": "[{\"kind\":\"note\"}]" }))
+        );
+        assert_eq!(
+            parse_command(&argv("board|edit|WEB|abc|--version|3|--text|Send invites")).unwrap(),
+            Command::Tool(
+                "update_board_items",
+                json!({ "project": "WEB", "items": [{ "id": "abc", "version": "3", "text": "Send invites" }] })
+            )
+        );
+        assert_eq!(
+            parse_command(&argv("board|restack|abc|0|--version|2")).unwrap(),
+            Command::Tool("restack_board_item", json!({ "id": "abc", "index": "0", "version": "2" }))
+        );
+        assert_eq!(
+            parse_command(&argv("board|remove|WEB|abc|def")).unwrap(),
+            Command::Refused("Removing items needs --yes.".into())
+        );
+        assert_eq!(
+            parse_command(&argv("board|remove|WEB|abc|def|--yes")).unwrap(),
+            Command::Tool("remove_board_items", json!({ "project": "WEB", "ids": ["abc", "def"] }))
+        );
+        assert!(parse_command(&argv("board")).is_err());
+        assert!(parse_command(&argv("board|add|WEB")).is_err());
+        assert!(parse_command(&argv("board|remove|WEB")).is_err());
+        assert!(parse_command(&argv("board|restack|abc")).is_err());
+    }
+
+    #[test]
+    fn board_commands_refuse_unknown_and_empty_options() {
+        let message = |line: &str| match parse_command(&argv(line)) {
+            Err(CoreError::InvalidInput { message }) => message,
+            other => panic!("{line} was not refused: {other:?}"),
+        };
+        // A typo must never pass as a saved change.
+        assert!(message("board|edit|WEB|abc|--version|1|--widht|200").contains("--widht"));
+        assert!(message("board|edit|WEB|abc|--version|1|--text|Hi|--colour|blue").contains("--colour"));
+        // The kind of an item can't change, so --kind is not an edit option.
+        assert!(message("board|edit|WEB|abc|--version|1|--kind|shape").contains("--kind"));
+        assert!(message("board|add|WEB|note|--text|Book venue|--colour|blue").contains("--colour"));
+        assert!(message("board|list|WEB|--all").contains("--all"));
+        assert!(message("board|remove|WEB|abc|--yes|--force").contains("--force"));
+        // Each command takes only its own options.
+        assert!(message("board|add|WEB|--items|[]|--ids|junk").contains("--ids"));
+        assert!(message("board|edit|WEB|--items|[]|--ids|junk").contains("--ids"));
+        assert!(message("board|remove|WEB|abc|--yes|--items|[]").contains("--items"));
+        // An edit with only a version would raise the version and change nothing.
+        assert!(message("board|edit|WEB|abc|--version|1").starts_with("Nothing to change"));
+    }
+
+    #[test]
+    fn the_command_and_string_values_reach_the_board() {
+        let store = store();
+        let Command::Tool(tool, arguments) =
+            parse_command(&argv("board|add|WEB|note|--text|Book venue|--x|-40|--y|0|--width|160|--height|120"))
+                .unwrap()
+        else {
+            panic!("not a tool call")
+        };
+        let added = call(&store, tool, &arguments).unwrap();
+        assert_eq!((added[0]["x"].as_i64(), added[0]["text"].as_str()), (Some(-40), Some("Book venue")));
+        let line = format!("board|edit|WEB|{}|--version|1|--y|300", added[0]["id"].as_str().unwrap());
+        let Command::Tool(tool, arguments) = parse_command(&argv(&line)).unwrap() else { panic!("not a tool call") };
+        assert_eq!(call(&store, tool, &arguments).unwrap()[0]["y"], 300);
+        let Command::Tool(tool, arguments) =
+            parse_command(&argv("board|add|WEB|pen|--width|50|--height|50|--points|[[0,0],[50,50]]|--color|red"))
+                .unwrap()
+        else {
+            panic!("not a tool call")
+        };
+        assert_eq!(call(&store, tool, &arguments).unwrap()[0]["points"], json!([[0, 0], [50, 50]]));
+        let Command::Tool(tool, arguments) = parse_command(&argv("board|add|WEB|--items|not json")).unwrap() else {
+            panic!("not a tool call")
+        };
+        assert!(call(&store, tool, &arguments).unwrap_err().to_string().contains("JSON array"));
+    }
+
+    #[test]
+    fn the_guide_explains_the_board() {
+        let guide = super::guide();
+        assert!(guide.contains("## Whiteboard"));
+        for words in [
+            "openboard board WEB",
+            "--version",
+            "you last read",
+            "Read the board before you add",
+            "--yes",
+            "list_board",
+        ] {
+            assert!(guide.contains(words), "the guide does not mention {words}");
+        }
+        assert!(!guide.contains('\u{2014}'), "no em dashes in the guide");
     }
 }
