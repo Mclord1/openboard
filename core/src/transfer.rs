@@ -14,11 +14,11 @@ use crate::whiteboard::{self, BoardItem};
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
-/// version 9 whiteboards.
+/// version 9 whiteboards, version 10 whiteboard tool styles and ink colours.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ImportMode {
@@ -836,7 +836,7 @@ mod tests {
             ),
             other => panic!("expected an import error, got {other:?}"),
         }
-        let newer = exported.replacen("\"version\": 9", "\"version\": 10", 1);
+        let newer = exported.replacen(&format!("\"version\": {VERSION},"), "\"version\": 99,", 1);
         assert!(matches!(source.import_json(newer, ImportMode::Merge), Err(CoreError::Import { .. })));
         assert_eq!(all_boards(&source), before);
     }

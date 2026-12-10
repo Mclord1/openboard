@@ -69,7 +69,7 @@ enum BoardTool: String, CaseIterable, Identifiable {
 /// always read the same. Inks follow the mode, so a line stays visible on the dark canvas.
 enum BoardPalette {
     static let fills = ["yellow", "peach", "pink", "green", "blue", "purple", "white"]
-    static let inks = ["ink", "red", "blue", "green", "purple"]
+    static let inks = ["ink", "black", "white", "red", "orange", "yellow", "green", "blue", "purple", "pink", "teal"]
 
     /// The words on every fill.
     static let wordsOnFill = NSColor(srgbRed: 0x1d / 255, green: 0x1c / 255, blue: 0x21 / 255, alpha: 1)
@@ -88,6 +88,12 @@ enum BoardPalette {
 
     static func ink(_ name: String, dark: Bool) -> NSColor {
         switch name {
+        case "black": .black
+        case "white": .white
+        case "orange": dark ? hex(0xFFAA66) : hex(0xA04900)
+        case "yellow": dark ? hex(0xFFD765) : hex(0x806000)
+        case "pink": dark ? hex(0xFF9DC6) : hex(0xA62960)
+        case "teal": dark ? hex(0x5DDCCB) : hex(0x00776B)
         case "red": dark ? hex(0xFF7A7A) : hex(0xC93636)
         case "blue": dark ? hex(0x74ABFF) : hex(0x2160CC)
         case "green": dark ? hex(0x66D487) : hex(0x2B8343)
@@ -268,6 +274,13 @@ final class BoardEditor {
     static let zoomSteps = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4]
 
     var tool: BoardTool = .select
+    var shape = "rounded"
+    var textFace = "system"
+    var textSize = 18
+    var penStyle = "medium"
+    var arrowStyle = ""
+
+    var textStyle: String { "\(textFace):\(textSize)" }
     /// The colour each kind gets when it is added (G4: yellow notes, white shapes and sections, ink).
     var colors: [String: String] = ["note": "yellow", "shape": "white", "section": "white",
                                     "text": "ink", "pen": "ink", "arrow": "ink"]
@@ -439,9 +452,17 @@ extension AppModel {
     /// Gives the chosen items a colour from their kind's list. Items whose kind takes the other list
     /// keep theirs.
     func recolorBoardItems(_ ids: Set<String>, to name: String) {
-        let changes = boardItems.filter { ids.contains($0.id) && BoardPalette.names(for: $0.kind).contains(name) && $0.color != name }
-            .map { BoardItemChange(item: $0, color: name) }
-        updateBoardItems(changes)
+        updateBoardItems(boardColorChanges(ids, to: name))
+    }
+
+    func boardColorChanges(_ ids: Set<String>, to name: String) -> [BoardItemChange] {
+        var affected = ids
+        if BoardPalette.fills.contains(name), let canvas = boardEditor.canvas {
+            for id in ids { affected.formUnion(canvas.descendants(of: id)) }
+        }
+        return boardItems.filter {
+            affected.contains($0.id) && BoardPalette.names(for: $0.kind).contains(name) && $0.color != name
+        }.map { BoardItemChange(item: $0, color: name) }
     }
 
     func reshapeBoardItems(_ ids: Set<String>, to shape: String) {
