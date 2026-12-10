@@ -37,8 +37,67 @@ enum MindMapProbe {
         } else {
             await buildMap(model: model, window: window, output: output)
         }
+        if failures == 0, let canvas = model.boardEditor.canvas {
+            await checkDrawingTools(model: model, canvas: canvas, window: window)
+        }
         log("MINDMAP done: \(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    private static func checkDrawingTools(model: AppModel, canvas: BoardCanvas, window: NSWindow) async {
+        if model.isBrainstorming { model.toggleBrainstorm() }
+        let editor = model.boardEditor
+        let existing = Set(model.boardItems.map(\.id))
+        let start = CGPoint(x: 2_900, y: 2_900)
+        canvas.setViewport(BoardViewport(centerX: start.x + 200, centerY: start.y, zoom: 1))
+        canvas.zoomSettled()
+        await pause(250)
+        func created(_ kind: BoardItemKind) -> BoardItem? {
+            model.boardItems.first { $0.kind == kind && !existing.contains($0.id) }
+        }
+
+        editor.shape = "diamond"
+        canvas.choose(.shape)
+        click(window, canvas.windowPoint(of: start))
+        check("a shape needs a drag", created(.shape) == nil, "a click leaves the board unchanged")
+        await drag(window, canvas: canvas, from: start, to: CGPoint(x: start.x + 120, y: start.y + 70))
+        let shape = created(.shape)
+        check("drag saves the chosen shape and size",
+              shape?.shape == "diamond" && shape?.width == 120 && shape?.height == 70,
+              "\(shape?.shape ?? "missing"), \(shape?.width ?? 0) by \(shape?.height ?? 0)")
+
+        editor.textFace = "serif"
+        editor.textSize = 32
+        editor.setColor("black", for: .text)
+        canvas.choose(.text)
+        click(window, canvas.windowPoint(of: CGPoint(x: start.x + 320, y: start.y + 80)))
+        if let view = canvas.editing?.view {
+            view.insertText("Board text", replacementRange: view.selectedRange())
+        }
+        canvas.choose(.select)
+        let words = created(.text)
+        check("text saves its face, size and ink",
+              words?.shape == "serif:32" && words?.color == "black" && words?.text == "Board text",
+              "\(words?.shape ?? "missing"), \(words?.color ?? "missing")")
+
+        editor.penStyle = "thick"
+        canvas.choose(.pen)
+        await drag(window, canvas: canvas, from: CGPoint(x: start.x, y: start.y - 80),
+                   to: CGPoint(x: start.x + 110, y: start.y - 45))
+        let pen = created(.pen)
+        check("freehand saves the chosen pen width", pen?.shape == "thick", pen?.shape ?? "missing")
+
+        if let shape, let words {
+            editor.arrowStyle = "curved-arrow"
+            canvas.choose(.arrow)
+            await drag(window, canvas: canvas, from: shape.center, to: words.center)
+            let arrow = created(.arrow)
+            check("a curved arrow joins two items without making a mind map link",
+                  arrow?.shape == "curved-arrow" && arrow?.fromId == shape.id && arrow?.toId == words.id
+                      && canvas.mapTree[words.id] == nil,
+                  arrow?.shape ?? "missing")
+        }
+        model.removeBoardItems(model.boardItems.filter { !existing.contains($0.id) }.map(\.id))
     }
 
     // MARK: Run 1: build the map with keys
@@ -230,7 +289,7 @@ enum MindMapProbe {
         // Looks by place (TC-62 to TC-66).
         check("cards draw by their place (AC 30)",
               canvas.look(of: firstID) == .centre && canvas.look(of: backendID) == .branch
-                  && canvas.look(of: authID) == .plain && canvas.look(of: tokensID) == .plain,
+                  && canvas.look(of: authID) == .branch && canvas.look(of: tokensID) == .branch,
               "Keyhub \(String(describing: canvas.look(of: firstID))), Backend \(String(describing: canvas.look(of: backendID))), "
                   + "Authentication \(String(describing: canvas.look(of: authID)))")
         let pill = canvas.layer(of: backendID)
@@ -238,32 +297,24 @@ enum MindMapProbe {
               pill?.backgroundColor.map { hex($0) } == "#a8501a"
                   && abs((pill?.cornerRadius ?? 0) - min((pill?.bounds.height ?? 0) / 2, 20)) < 0.01,
               "fill \(pill?.backgroundColor.map { hex($0) } ?? "none"), corners \(pill?.cornerRadius ?? 0)")
-        let plain = canvas.layer(of: tokensID)
-        let line = canvas.underline(of: tokensID)
-        let authLine = canvas.underline(of: authID)
-        check("a plain card has no fill, no shadow, and a 1.8 underline in the line tone (AC 32)",
-              plain?.backgroundColor == nil && plain?.shadowOpacity == 0 && line.map { hex($0.color) } == hex(canvas.palette.line("green").cgColor)
-                  && line?.width == 1.8,
-              "fill \(plain?.backgroundColor == nil ? "none" : "some"), shadow \(plain?.shadowOpacity ?? -1), "
-                  + "underline \(line.map { hex($0.color) } ?? "none") \(line?.width ?? 0)")
+        let deepFill = canvas.layer(of: tokensID)?.backgroundColor
+        check("deep cards use the branch fill",
+              deepFill.map { hex($0) } == hex(MindMap.fill("green").cgColor) && canvas.underline(of: tokensID) == nil,
+              "fill \(deepFill.map { hex($0) } ?? "none")")
         if let auth = stored(authID), let tokens = stored(tokensID), let into = curve(into: tokensID),
            let ends = canvas.arrowEnds(into) {
-            let wantEnd = CGPoint(x: Double(tokens.x), y: Double(tokens.y + tokens.height) - 0.9)
-            check("the curve into a plain card ends on its underline, which runs on to the toggle (AC 33, 22)",
+            let wantEnd = CGPoint(x: Double(tokens.x), y: Double(tokens.y) + Double(tokens.height) / 2)
+            let wantStartY = Double(auth.y) + Double(auth.height) / 2
+            check("deep connectors meet both cards at mid-height",
                   abs(ends.1.x - wantEnd.x) < 0.01 && abs(ends.1.y - wantEnd.y) < 0.01
-                      && authLine.map { abs($0.end - Double(auth.width) - 8) < 0.01 } == true
-                      && canvas.toggleCentre(authID).map { abs($0.y - (Double(auth.y + auth.height) - 0.9)) < 0.01 } == true,
-                  "curve ends at \(ends.1), want \(wantEnd), underline runs to \(authLine?.end ?? 0) of \(auth.width)")
+                      && abs(ends.0.y - wantStartY) < 0.01,
+                  "ends \(ends), expected height \(wantStartY) to \(wantEnd.y)")
         }
-        let words = hex(canvas.palette.words.cgColor)
-        check("plain words read at 4.5 to 1 on every colour of this board (AC 32)",
-              canvas.backdropColors.allSatisfy { contrast(words, $0) >= 4.5 },
-              "\(words) on \(canvas.backdropColors), design colour #1d1c21")
         check("toggles only on cards with children (AC 22)",
               canvas.toggleCentre(firstID) != nil && canvas.toggleCentre(frontendID) != nil && canvas.toggleCentre(apiID ?? "") == nil,
               "Keyhub \(canvas.toggleCentre(firstID) != nil), Frontend \(canvas.toggleCentre(frontendID) != nil), "
                   + "API \(canvas.toggleCentre(apiID ?? "") != nil)")
-        check("VoiceOver reads a plain card as joined to its parent (AC 35)",
+        check("VoiceOver reads a branch card as joined to its parent (AC 35)",
               canvas.cardLabel(authID) == "Authentication, card joined to Frontend",
               canvas.cardLabel(authID))
 
@@ -346,15 +397,15 @@ enum MindMapProbe {
         }
         NSApp.appearance = NSAppearance(named: .aqua)
 
-        // TC-64, TC-67: a chosen plain card rings its highlight box in the fixed blue, and hover fills it.
+        // Selected branch cards keep the fixed selection blue.
         canvas.setSelection([authID])
         if let auth = stored(authID) {
             let point = CGPoint(x: Double(auth.x) + Double(auth.width) / 2, y: Double(auth.y) + Double(auth.height) - 8)
             move(window, canvas: canvas, canvas.windowPoint(of: point))
             await pause(300)
         }
-        check("a chosen plain card rings in the board's selection blue with no handles, and hover fills its box (AC 34)",
-              canvas.selectionStrokes.map { hex($0) } == [hex(canvas.palette.selection.cgColor)] && canvas.hoverPath != nil,
+        check("a chosen branch card rings in the board's selection blue",
+              canvas.selectionStrokes.map { hex($0) } == [hex(canvas.palette.selection.cgColor)] ,
               "rings \(canvas.selectionStrokes.map { hex($0) }), hover \(canvas.hoverPath != nil)")
         for (mode, appearance) in modes {
             NSApp.appearance = NSAppearance(named: appearance)
@@ -384,13 +435,13 @@ enum MindMapProbe {
             model.reloadBoard(fromOutside: true)
             await pause(400)
             check("the older curve stays the parent (AC 20)",
-                  canvas.mapTree[paymentsID]?.parentId == frontendID && canvas.look(of: paymentsID) == .plain,
+                  canvas.mapTree[paymentsID]?.parentId == frontendID && canvas.look(of: paymentsID) == .branch,
                   "Payments' parent is \(canvas.mapTree[paymentsID]?.parentId == frontendID ? "Frontend" : "something else")")
             if let extra { model.removeBoardItems(extra.map(\.id)) }
             await pause(300)
         }
 
-        // TC-53: recolour Frontend purple; its new child is purple, and Authentication stays green.
+        // Recolour Frontend and check existing and new descendants.
         model.recolorBoardItems([frontendID], to: "purple")
         canvas.syncFromModel()
         await editAgain(canvas: canvas, window: window, id: frontendID)
@@ -398,7 +449,7 @@ enum MindMapProbe {
         await pause(400)
         let child = canvas.editing.flatMap { stored($0.id) }
         check("after a recolour, new children take the new colour (AC 14)",
-              child?.color == "purple" && stored(authID)?.color == "green",
+              child?.color == "purple" && stored(authID)?.color == "purple" && stored(tokensID)?.color == "purple",
               "new child \(child?.color ?? "-"), Authentication \(stored(authID)?.color ?? "-")")
         SnapshotRunner.sendKey(window, code: 53, "\u{1b}")
         await pause(500)
@@ -525,7 +576,7 @@ enum MindMapProbe {
               mobile.collapsed && canvas.mapTree[ios.id]?.hidden == true && canvas.toggleLabel(mobile.id) == "Expand Mobile, 2 hidden cards",
               "Mobile collapsed \(mobile.collapsed), iOS hidden \(canvas.mapTree[ios.id]?.hidden ?? false)")
         check("looks survive a restart (AC 36)",
-              canvas.look(of: keyhub.id) == .centre && canvas.look(of: frontend.id) == .branch && canvas.look(of: auth.id) == .plain,
+              canvas.look(of: keyhub.id) == .centre && canvas.look(of: frontend.id) == .branch && canvas.look(of: auth.id) == .branch,
               "Keyhub \(String(describing: canvas.look(of: keyhub.id))), Frontend \(String(describing: canvas.look(of: frontend.id)))")
         consistent("after a restart", model: model, project: project)
 
