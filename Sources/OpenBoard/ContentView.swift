@@ -14,6 +14,7 @@ struct ContentView: View {
     @AppStorage(SettingKey.sidebarAutoHides) private var autoHides = true
     @ViewState private var isFullScreen = false
     @ViewState private var isPeeking = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var inset: CGFloat {
         guard showsFrame, !(isFullScreen && inFullScreen == .hide) else { return 0 }
@@ -23,9 +24,11 @@ struct ContentView: View {
     var body: some View {
         let inset = inset
         let width = sidebarWidth.clamped(to: Sidebar.widths)
+        // Brainstorm mode hides the sidebar but keeps the traffic lights (Design Brief, brainstorm mode).
+        let showsSidebar = model.isSidebarVisible && !model.isBrainstorming
         ZStack(alignment: .leading) {
             HStack(spacing: 0) {
-                if model.isSidebarVisible {
+                if showsSidebar {
                     SidebarView(model: model)
                         .frame(width: width)
                         .overlay(alignment: .trailing) {
@@ -35,7 +38,7 @@ struct ContentView: View {
                             SidebarResizeHandle(width: $sidebarWidth, verticalInset: inset + cornerRadius)
                                 .offset(x: inset + SidebarResizeHandle.hitWidth / 2)
                         }
-                        .transition(.move(edge: .leading))
+                        .transition(reduceMotion ? .opacity : .move(edge: .leading))
                         .zIndex(1)
                 }
                 PageCard(model: model, inset: inset, cornerRadius: cornerRadius)
@@ -45,7 +48,7 @@ struct ContentView: View {
                 }
             }
             .animation(.snappy(duration: 0.25), value: model.showsInspector)
-            if !model.isSidebarVisible && autoHides {
+            if !model.isSidebarVisible && autoHides && !model.isBrainstorming {
                 if isPeeking {
                     PeekingSidebar(model: model, width: width, cornerRadius: cornerRadius) {
                         isPeeking = false
@@ -63,10 +66,15 @@ struct ContentView: View {
             }
         }
         .animation(.snappy(duration: 0.22), value: isPeeking)
+        // The sidebar and header slide away over 0.25 seconds. With Reduce Motion they cross-fade in 0.15.
+        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.25), value: model.isBrainstorming)
         .onChange(of: model.isSidebarVisible) { isPeeking = false }
+        .onChange(of: model.isBrainstorming) { isPeeking = false }
         // The traffic lights belong to the sidebar: they hide with it and come back while it peeks.
-        .background(WindowControls(isHidden: !model.isSidebarVisible && !isPeeking))
-        .background(MainWindowSetup())
+        // Brainstorm mode keeps them.
+        .background(WindowControls(isHidden: !model.isSidebarVisible && !isPeeking && !model.isBrainstorming))
+        // Brainstorm mode has no top strip to double-click (OB-WIN-1-FE Q2), and search covers it.
+        .background(MainWindowSetup(stripDoubleClicks: !model.isBrainstorming && !model.isSearching))
         .background { WindowBackground(model: model) }
         .ignoresSafeArea()
         .overlay {
@@ -176,7 +184,7 @@ private struct PageCard: View {
             .overlay {
                 if inset > 0 {
                     card.strokeBorder(.separator.opacity(0.7), lineWidth: 0.5)
-                } else if model.isSidebarVisible {
+                } else if model.isSidebarVisible && !model.isBrainstorming {
                     HStack {
                         Rectangle().fill(.separator).frame(width: 1)
                         Spacer()
@@ -330,7 +338,7 @@ private struct ProjectPrompts: ViewModifier {
             ) { project in
                 Button("Delete Project", role: .destructive) { model.deleteProject(project) }
             } message: { _ in
-                Text("Its lanes, labels, modules, and tasks are deleted too. You can’t undo this.")
+                Text("Its lanes, labels, modules, tasks, and whiteboard are deleted too. You can’t undo this.")
             }
     }
 }

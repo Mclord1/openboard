@@ -8,6 +8,9 @@ pub enum CoreError {
     InvalidInput { message: String },
     #[error("{message}")]
     Import { message: String },
+    /// A whiteboard item was saved by someone else after the writer read it. `version` is the saved one.
+    #[error("Item {id} changed since you read it. Read the board again.")]
+    Conflict { id: String, version: i64 },
 }
 
 impl CoreError {

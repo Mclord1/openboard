@@ -5,16 +5,16 @@ Feature: Project Whiteboard
 Spec ID: OB-WB-001
 Produced by: Flash (SPEC4, standalone)
 Execution mode: standalone
-Input artifacts: Mclord's request in chat on 07/12/2026, a study of Claude's Whiteboard type, a read of the OpenBoard code
+Input artifacts: Mclord's request in chat on 07/12/2026, a study of Claude's Whiteboard type, a read of the OpenBoard code, Mclord's mind-map change request on 08/12/2026, Mclord's answers to Q9 to Q11 and his collapse request on 08/12/2026, Mclord's card look decision of 08/12/2026 (option B, the MindMeister look)
 Status: PENDING APPROVAL
 Next gate: Mclord approval (approve: yes)
-Evidence: documents/PROJECT_MAP.md, core/src/db.rs, core/src/model.rs, core/src/store.rs, core/src/agent.rs, core/src/transfer.rs, Sources/OpenBoard/AppModel.swift, Sources/OpenBoard/ProjectView.swift, Sources/OpenBoard/AppCommands.swift, Sources/OpenBoard/ContentView.swift, Sources/OpenBoard/ManageProjectsView.swift
+Evidence: documents/PROJECT_MAP.md, core/src/db.rs, core/src/model.rs, core/src/store.rs, core/src/agent.rs, core/src/transfer.rs, Sources/OpenBoard/AppModel.swift, Sources/OpenBoard/ProjectView.swift, Sources/OpenBoard/AppCommands.swift, Sources/OpenBoard/ContentView.swift, Sources/OpenBoard/ManageProjectsView.swift, core/src/whiteboard.rs, Sources/OpenBoard/AppModel+Whiteboard.swift
 
 REQUIRED SKILLS USED
 --------------------
 - voice — PASS — voice-check.py run on this file, 0 blocking findings
 - context-node-gate — N/A (standalone SPEC4, no Jax context tree: read documents/PROJECT_MAP.md and the code files listed under Evidence)
-- srs-functional — PASS — tickets produced: 11, BE/FE split: yes. Engine and agent tools are BE. Mac screens are FE
+- srs-functional — PASS — tickets produced: 12, BE/FE split: yes. Engine and agent tools are BE. Mac screens are FE
 - numeric-oracle-check — N/A (standalone SPEC4, no formula-derived numbers: every limit is a chosen rule, listed once in Shared Rules)
 
 CONTRACT CHECK
@@ -62,6 +62,16 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 | Brainstorm mode | A full-window view of the board with the sidebar and project header hidden, built for adding ideas fast with the keyboard. |
 | Current note | In brainstorm mode, the note being typed in, or else the last note chosen. |
 | Floating toolbar | The small bar of tools that floats over the board, instead of sitting in the project header. |
+| Card | A note that is part of a mind map. Brainstorm screen words say "card". The dock tool keeps the name "Note". |
+| Curve | An arrow saved with the shape "curve". It joins a parent card to a child card in a mind map. |
+| Parent | The card at the start of a curve that ends on this card. When two curves end on it, the older curve's start is the parent. A straight arrow never makes a parent. |
+| Older curve | The curve with the lower stack place. New items always go on top, so this is the curve added first. |
+| Child and sibling | A child is a card with a given parent. Siblings are children of the same parent. |
+| Centre card | A card with no parent. A mind map grows out from it. It stays put while the map moves around it. |
+| Map | A centre card plus every card that grows from it. A note is part of a map when a curve starts or ends on it. |
+| Subtree | A card's children, their children, and so on down. |
+| Collapsed card | A card whose subtree is hidden. Its toggle shows how many cards are hidden. |
+| Branch | One child of the centre card, plus every card that grows from that child. |
 
 ---
 
@@ -77,11 +87,18 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 | R-WB-06 Version check | A change must name the version the writer last saw. If the stored version is newer, the change is refused and nothing is saved. A new item starts at version 1. |
 | R-WB-07 Stacking | Later items sit on top of earlier ones. Sections always sit behind every other kind. |
 | R-WB-08 Same board | An arrow may only join two items on the same board. It may not join to another arrow or to itself. |
-| R-WB-09 Free spot | A new note in brainstorm mode, or a Tidy Up grid, keeps 24 points between items. A note joined by an arrow sits 64 points away. |
+| R-WB-09 Free spot | A Tidy Up grid keeps 24 points between items. Brainstorm mode places new cards by R-WB-13 instead. |
+| R-WB-10 Curves | An arrow's shape is either empty, which means straight, or "curve". Any other shape on an arrow is refused. A curve is a smooth S-shaped line with no arrowhead. It runs from its start card's right side to its end card's left side. Each end sits level with the card's middle. A plain card is the exception: there the end sits on its underline (R-WB-16). A curve stays a curve in and out of brainstorm mode, and after a restart. A curve takes the branch colour of the card it ends on. In dark mode it uses a lighter shade of that colour, so it stays clear on the dark board. A straight arrow keeps its head and its ink. Both kinds follow their items when they move. |
+| R-WB-11 Card fit | A note fits its words when it is part of a map, or was made in brainstorm mode. Words are 14-point medium, with 12 points of padding on each side. Words sit in the middle of the card, across and down. On a plain card they sit 6 points above the underline instead (R-WB-16). One line of words makes a card about 40 points tall. The width grows with the words from 120 to 240 points. Past 240 points the words wrap, and the height grows instead. Sizes are whole numbers, rounded up, and stay inside R-WB-04. |
+| R-WB-12 Branch colours | Branch colours run in this order: yellow, peach, pink, green, blue, purple. The order skips the centre card's own colour. A new child of the centre card takes the first colour in the order that no child uses yet. When every colour is in use, it counts the children and goes round the order again. With a yellow centre and five children, the sixth child gets peach. A card deeper in a branch takes its parent's colour, whatever that is now. |
+| R-WB-13 Map layout | The map places every card. The centre card stays where it is. A card's children stand in one column, 48 points right of the card's right edge. Children sit 12 points apart, in their top-to-bottom order. A new card goes at the bottom of its column. Each child gets a band as tall as its whole visible subtree, so subtrees never overlap. A child sits in the middle of its own band, top to bottom. The column of bands is centred, top to bottom, on its parent's middle. A collapsed subtree takes no room. When a map card grows, shrinks, joins, leaves, collapses or expands, every other card in the map moves to keep these gaps. What items outside the map do is open question Q12. |
+| R-WB-14 Zoom limits | Zoom runs from 10% to 400%. Every way of zooming stops hard at each limit. A pinch shows no stretch or bounce past a limit. |
+| R-WB-15 Collapse | Every card with children shows a small round toggle. It sits just right of the card's right edge, where its curves start. It is level with the card's middle, or with the underline on a plain card. Clicking it hides the card's whole subtree and the curves inside it. Clicking again shows them. A collapsed card's toggle shows how many cards are hidden. Collapsed is saved on the card, so it survives a restart. Hidden cards still count toward the 800-item limit. ⌘/ and the Whiteboard menu item do the same for the current card. |
+| R-WB-16 Card looks | A map card's look follows its place in the map. Its saved data stays the same. A card with no parent keeps the note look, with its pastel fill. A child of that card is a branch card: a pill in the strong fill of its colour, with white words. Any deeper card is a plain card: words with no fill, on an underline in its branch line tone. The strong fills are yellow #8a6500, peach #a8501a, pink #a8285e, green #267a3c, blue #2160cc and purple #7446c2. A white card uses grey #55525c. White words keep at least 4.5 to 1 on every fill. Each underline keeps at least 3 to 1 on the board in both modes. All looks share the R-WB-11 size, so a change of look never moves a card. A card in a curve loop with no centre card keeps the note look. |
 
 ---
 
-## Ticket 1 of 11 — Whiteboard Storage and Reading (BE)
+## Ticket 1 of 12 — Whiteboard Storage and Reading (BE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -104,7 +121,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 2 of 11 — Change Items with a Version Check (BE)
+## Ticket 2 of 12 — Change Items with a Version Check (BE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -127,7 +144,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 3 of 11 — Agent Tools for the Board (BE)
+## Ticket 3 of 12 — Agent Tools for the Board (BE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -150,7 +167,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 4 of 11 — Boards in Export and Import (BE)
+## Ticket 4 of 12 — Boards in Export and Import (BE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -173,7 +190,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 5 of 11 — Whiteboard Tab and Canvas (FE)
+## Ticket 5 of 12 — Whiteboard Tab and Canvas (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -187,14 +204,14 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 | **Inputs** | 1. Click on the Whiteboard tab, or the ⌘5 shortcut, or the menu item. <br>2. Two-finger scroll, pinch, ⌘+ and ⌘−. |
 | **Data & Dependencies** | 1. OB-WB-1-BE. <br>2. `ProjectTab` in `Sources/OpenBoard/AppModel.swift`. <br>3. Tab menu in `Sources/OpenBoard/AppCommands.swift`. <br>4. Engine contract file named at the top. |
 | **Process / User Flow** | 1. The person opens a project. <br>2. The person picks Whiteboard. <br>3. The app reads the board and draws every item. <br>4. The person scrolls to pan and pinches to zoom. <br>5. The person leaves the tab. The app remembers the place and zoom for that project. |
-| **Acceptance Criteria** | 1. The Whiteboard tab must appear after Labels in every project, with a menu item and ⌘5. <br>2. When the board is empty, the hint "Pick a tool below, then click to add it." must show in the middle. <br>3. Zoom must run from 10% to 400%. Zoom to Fit must show every item. Its shortcut is open question Q4, because ⌘0 is already Home. <br>4. When the person comes back to the tab, the place and zoom must be as they left them, until the app quits. <br>5. Each project must show only its own board. <br>6. The canvas must read well in light and dark mode. <br>7. A board of 800 items must open in under one second on an M1 Mac. |
+| **Acceptance Criteria** | 1. The Whiteboard tab must appear after Labels in every project, with a menu item and ⌘5. <br>2. When the board is empty, the hint "Pick a tool below, then click to add it." must show in the middle. <br>3. Zoom must run from 10% to 400% and stop hard at each limit (R-WB-14). Zoom to Fit must show every item. Its shortcut is open question Q4, because ⌘0 is already Home. <br>4. When the person comes back to the tab, the place and zoom must be as they left them, until the app quits. <br>5. Each project must show only its own board. <br>6. The canvas must read well in light and dark mode. <br>7. A board of 800 items must open in under one second on an M1 Mac. |
 | **Error States & Messages** | 1. [500 Storage] wb_load_failed — "The whiteboard couldn't be opened. Your other work is safe." — A Try Again button reads the board again. |
 | **Edge Cases** | 1. The project is deleted by an agent while its board is open: the app goes back to Home, as it does for tasks. <br>2. Items lie very far apart: Zoom to Fit shows them all, down to the 10% limit. <br>3. The person switches project with a swipe: the new project's board shows, not the old one. |
 | **Post-conditions** | 1. The board is on screen and ready for editing. |
 
 ---
 
-## Ticket 6 of 11 — Add and Edit Items (FE)
+## Ticket 6 of 12 — Add and Edit Items (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -215,7 +232,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 7 of 11 — Arrows Between Items (FE)
+## Ticket 7 of 12 — Arrows Between Items (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -236,7 +253,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 8 of 11 — Live Updates from Other Writers (FE)
+## Ticket 8 of 12 — Live Updates from Other Writers (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -257,7 +274,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 9 of 11 — Brainstorm Mode (FE)
+## Ticket 9 of 12 — Brainstorm Mode (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -269,16 +286,16 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 | **User Story** | As a person with a head full of ideas, I want to type them out one after another so that I don't lose them while I fiddle with the mouse. |
 | **Pre-conditions** | 1. The Whiteboard tab is open. |
 | **Inputs** | 1. ⌘. or the Brainstorm button on the floating toolbar, to enter and to leave. <br>2. Typing. <br>3. Return, Shift-Return, Tab and Esc. |
-| **Data & Dependencies** | 1. OB-WB-2-BE, adds with temporary names, so a note and its arrow save together. <br>2. OB-WB-6-FE and OB-WB-7-FE for notes and arrows. <br>3. Layout rule R-WB-09. |
-| **Process / User Flow** | 1. The person presses ⌘. <br>2. The sidebar and project header slide away. The board fills the window. <br>3. If no note is chosen, a new note appears in the middle of the view and typing starts. If a note is chosen, typing starts at the end of its words. <br>4. The person types an idea and presses Return. <br>5. The note is saved. A new note appears below it, and typing starts there. <br>6. The person presses Tab instead. A new note appears to the right, joined by an arrow from the current note. <br>7. The person presses Esc to stop typing, then Esc again or ⌘. to leave. |
-| **Acceptance Criteria** | 1. ⌘. must enter and leave brainstorm mode, with a menu item in the View menu. <br>2. In brainstorm mode, the sidebar and project header must be hidden. The floating toolbar must stay, showing only the colour, three key hints and "Leave brainstorm". <br>3. While typing in a note, Return must save it and start a new note below it (R-WB-09). <br>4. While typing in a note, Shift-Return must add a line break. <br>5. While typing in a note, Tab must save it and start a new note to its right, joined by an arrow. The note and arrow must save together, or not at all. <br>6. A new note must take the colour of the current note. <br>7. The view must glide to keep the new note on screen. <br>8. When typing ends on an empty new note, that note and its arrow must be removed. <br>9. Leaving brainstorm mode must keep every note and show the sidebar and header again. <br>10. Brainstorm mode must not be remembered after the app quits. |
+| **Data & Dependencies** | 1. OB-WB-2-BE, adds with temporary names, so a note and its arrow save together. <br>2. OB-WB-6-FE and OB-WB-7-FE for notes and arrows. <br>3. Layout rule R-WB-13. Curves, card sizes and branch colours come from OB-WB-12-FE. |
+| **Process / User Flow** | 1. The person presses ⌘. <br>2. The sidebar and project header slide away. The board fills the window. <br>3. If no note is chosen, a new note appears in the middle of the view and typing starts. If a note is chosen, typing starts at the end of its words. <br>4. The person types an idea and presses Return. <br>5. The note is saved. A new note appears under its lowest sibling, joined to the same parent by a curve. Typing starts there. <br>6. The person presses Tab instead. A new note appears to the right, joined by a curve from the current note. <br>7. The person presses Esc to stop typing, then Esc again or ⌘. to leave. |
+| **Acceptance Criteria** | 1. ⌘. must enter and leave brainstorm mode, with a menu item in the View menu. <br>2. In brainstorm mode, the sidebar and project header must be hidden. The floating toolbar must stay, showing only the colour, three key hints and "Leave brainstorm". <br>3. While typing in a note, Return must work as OB-WB-12-FE sets out. It adds a sibling joined to the same parent, or a child on the centre card. It never adds an unjoined note. <br>4. While typing in a note, Shift-Return must add a line break. <br>5. While typing in a note, Tab must save it and start a child to its right, joined by a curve (R-WB-10, R-WB-13). The note and curve must save together, or not at all. <br>6. A new note must take its colour by R-WB-12. <br>7. The view must glide to keep the new note on screen. <br>8. When typing ends on an empty new note, that note and its curve must be removed. <br>9. Leaving brainstorm mode must keep every note and show the sidebar and header again. <br>10. Brainstorm mode must not be remembered after the app quits. |
 | **Error States & Messages** | 1. [422 InvalidInput] wb_board_full — "This board is full. It holds at most 800 items." — No new note is added. Typing ends. <br>2. [500 Storage] any — "Your change couldn't be saved. Try again." — The note being typed keeps its words on screen, so nothing is lost. |
-| **Edge Cases** | 1. The spot for a new note is taken: the note moves further down, or further right for Tab, until it finds a free spot. <br>2. An agent removes the current note while the person types: typing ends and the message "This item was removed somewhere else." shows. <br>3. The person switches project with ⌃1 to ⌃9: brainstorm mode ends first. <br>4. The board is at 799 items and Tab needs two (a note and an arrow): nothing is added and the full-board message shows. <br>5. The person presses ⌘. while typing in a note: brainstorm mode ends. The menu item must win over the text field's own Cancel. <br>6. The free spot lies inside a section: the note may land there. Sections and arrows never block a new note. |
-| **Post-conditions** | 1. Every idea typed is a saved note. Joined ideas have saved arrows. |
+| **Edge Cases** | 1. The map layout places the new note (R-WB-13). What items outside the map do is open question Q12. <br>2. An agent removes the current note while the person types: typing ends and the message "This item was removed somewhere else." shows. <br>3. The person switches project with ⌃1 to ⌃9: brainstorm mode ends first. <br>4. The board is at 799 items and Return or Tab needs two (a note and a curve): nothing is added and the full-board message shows. <br>5. The person presses ⌘. while typing in a note: brainstorm mode ends. The menu item must win over the text field's own Cancel. <br>6. A new note's spot lies inside a section: the note may land there. Sections never move map cards. |
+| **Post-conditions** | 1. Every idea typed is a saved note. Joined ideas have saved curves. |
 
 ---
 
-## Ticket 10 of 11 — Look and Smooth Motion (FE)
+## Ticket 10 of 12 — Look and Smooth Motion (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -299,7 +316,7 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 
 ---
 
-## Ticket 11 of 11 — Tidy Up (FE)
+## Ticket 11 of 12 — Tidy Up (FE)
 
 | Field | Requirement Specification |
 |:------|:--------------------------|
@@ -317,6 +334,29 @@ Proposed IDs follow `OB-WB-[number]-[BE|FE]`. Please confirm them before any tra
 | **Error States & Messages** | 1. [409 Conflict] wb_version_clash — "This item was just changed somewhere else. It now shows the newest version." — No item moves. The board shows the saved places. <br>2. [500 Storage] any — "Your change couldn't be saved. Try again." — No item moves. |
 | **Edge Cases** | 1. Items have different sizes: each grid cell is as big as the largest item. <br>2. An agent moves one chosen item just before the save: the save clashes and nothing moves. <br>3. The grid would pass the board's edge limit (R-WB-04): it is refused with wb_out_of_range wording and nothing moves. |
 | **Post-conditions** | 1. The chosen items sit in a saved grid. |
+
+---
+
+## Ticket 12 of 12 — Mind-Map Brainstorm (FE)
+
+| Field | Requirement Specification |
+|:------|:--------------------------|
+| **Requirement ID** | OB-WB-12-FE |
+| **Title** | Grow a Mind Map in Brainstorm Mode (FE) |
+| **Description** | Brainstorm mode builds a mind map, like MindMeister. Cards fit their words, with the words centred. Smooth curves join each parent to its children. Return adds a sibling and Tab adds a child. Each branch keeps one colour. The map lays itself out, so cards never overlap. A toggle on each parent hides or shows its subtree. Cards take the MindMeister look by their place: the centre card stays a note, its children are strong pills, and deeper cards are underlined words. The engine gains the arrow shape "curve", a saved collapsed flag, and the map rules. |
+| **Priority / Release** | High — Version 1 (change requests of 08/12/2026) |
+| **Actor(s)** | Person using the Mac app. An AI agent may also add curves. |
+| **User Story** | As a person brainstorming, I want my ideas to grow into a tidy, coloured map so that I can see how they connect. |
+| **Pre-conditions** | 1. Brainstorm mode is on (OB-WB-9-FE). <br>2. The person is typing in a card. |
+| **Inputs** | 1. Typing. <br>2. Return, Shift-Return, Tab and Esc while typing. <br>3. The colour button on the floating toolbar. <br>4. A click on a card's toggle, ⌘/, or the Collapse Branch menu item. |
+| **Data & Dependencies** | 1. OB-WB-2-BE adds with temporary names, so a card and its curve save in one call. <br>2. OB-WB-3-BE help text and MCP tools, which must name the "curve" shape and the collapsed flag. <br>3. OB-WB-9-FE keys and view glide. <br>4. Rules R-WB-03, R-WB-04, R-WB-10 to R-WB-13, R-WB-15 and R-WB-16. <br>5. `check`, `board_map_parents`, `board_map_layout`, `board_branch_color`, `board_map_looks` and `board_branch_tone` in `core/src/whiteboard.rs`. <br>6. A second board upgrade step, which adds the collapsed flag. <br>7. Brainstorm actions in `Sources/OpenBoard/AppModel+Whiteboard.swift`. |
+| **Process / User Flow** | 1. The person presses ⌘. and types "Keyhub" in the centre card. <br>2. The person presses Tab. A child starts to the right, joined by a curve. They type "Backend". <br>3. The person presses Return. A sibling starts under "Backend", joined to "Keyhub". They type "Mobile", press Return, and type "Frontend". <br>4. The person presses Tab on "Frontend" and types "Authentication". It takes the colour of "Frontend". <br>5. Each card grows with its words while the person types. The other cards glide to keep their gaps. Esc ends typing, and the size and places are saved. <br>6. "Keyhub" stays put. Its children form one column, centred on it. <br>7. The person clicks the toggle on "Frontend". "Authentication" and its curve hide, and the toggle shows 1. A second click shows them again. |
+| **Acceptance Criteria** | 1. When Return or Tab adds a card in brainstorm mode, the line from its parent must be a curve with no arrowhead (R-WB-10). <br>2. The curve must save as an arrow with the shape "curve". The engine must accept an empty shape or "curve" on an arrow, and refuse any other. A Rust test must cover all three cases. <br>3. When either joined card moves or resizes, its curve must follow at once. Arrows made with the Arrow tool must stay straight, with a head. <br>4. A curve must stay a curve after brainstorm mode ends and after a restart. It must never turn into a straight arrow. <br>5. A new card in brainstorm mode must start 120 points wide and about 40 points tall (R-WB-11). <br>6. While the person types, the card must resize to fit its words (R-WB-11). The new size must save once, with the words, when typing ends. <br>7. A note fits its words when it is part of a map, or was made in brainstorm mode (Q10). A note is part of a map when a curve starts or ends on it. Every other note keeps its saved size. <br>8. While typing in a card that has a parent, Return must save it. A new card must start at the bottom of its siblings' column, joined to the same parent by a curve (R-WB-13). <br>9. The new card and its curve must save together, or not at all. <br>10. While typing in any card with no parent, Return must act like Tab. <br>11. Tab must save the card and start a child to its right, joined by a curve. When the card already has children, the new child goes at the bottom of their column. <br>12. Shift-Return must still add a line break. Esc must still stop typing. When typing ends on an empty new card, the card and its curve must be removed. <br>13. A new child of the centre card must take the next branch colour (R-WB-12). A new card deeper in a branch must take its parent's colour. <br>14. After the person recolours a card, its new children must take the new colour. Cards already there keep their colours. <br>15. The `openboard` help and the MCP tools must say that arrows take an empty shape or "curve". They must also say that notes take a collapsed flag. <br>16. Words must sit in the middle of each card, across and down. On a plain card they must sit centred across, 6 points above the underline (R-WB-16). <br>17. When a map card grows, shrinks, is added or is removed, every other card in that map must move to keep the R-WB-13 gaps. Cards glide to their new places. With Reduce Motion on, they jump. <br>18. Subtrees must never overlap. Each column of children must be centred, top to bottom, on its parent. <br>19. Moved places must save in one call with the change that caused them. That is the words and size when typing ends, or the collapse change. If that save fails, the board reloads and shows the saved places. <br>20. The parent lookup must live in the Rust core, with a test. When two curves end on one card, the older curve's start is the parent (Q9). <br>21. The map layout must be a Rust function with tests. Swift only measures words, draws curves and toggles, and glides cards. <br>22. Every card with children must show a round toggle just right of its right edge (R-WB-15). On a plain card it must sit at the end of the underline. A card with no children shows none. <br>23. Clicking the toggle must hide the card's whole subtree and the curves inside it. Clicking again must show them. The click must not choose the card or start typing. <br>24. A collapsed card's toggle must show how many cards are hidden. The map must close the gap the subtree leaves. <br>25. Collapsed must be saved on the card and survive a restart. <br>26. ⌘/ must collapse or expand the current card. The Whiteboard menu must hold the same action, named Collapse Branch or Expand Branch. It is greyed out when the current card has no children. <br>27. VoiceOver must read the toggle as "Collapse Frontend, 1 card" when open. It must read "Expand Frontend, 1 hidden card" when collapsed. It says "cards" for more than one. <br>28. In dark mode, each curve must use a lighter shade of its branch colour. Each curve must keep at least 3 to 1 contrast with the board in both modes. <br>29. Brainstorm screen words must say "card". The dock tool keeps the name "Note". <br>30. Each map card must draw by its place (R-WB-16). A card with no parent keeps the note look. Its children are branch pills. Every deeper card is a plain card. <br>31. A branch pill must use the strong fill of its colour in both modes, with white 14-point medium words. Its corners are half its height, up to 20 points. White words must keep at least 4.5 to 1 on every fill. <br>32. A plain card must have no fill and no shadow. Its words are #1d1c21 in light mode and #ecebef in dark mode. Its underline runs the card's full width, 1.8 points thick, or 2.4 with Increase Contrast. It takes the branch line tone of the mode. The underline must keep at least 3 to 1 on the board, and the words at least 4.5 to 1. <br>33. The curve into a plain card must end at the left end of its underline. On a plain card with children, the underline must run on to the toggle. <br>34. A plain card must draw selection, hover and the agent ring round a highlight box. The box is the card's width, from 10 points below its top to its bottom, with 8-point corners. Selection is a 2-point ring, 3 points out, in #0a5fd1 light and #5ea2ff dark. The agent ring is 3 points, 4 points out, in #8a6500 light and #ffd63b dark. A click anywhere in the card's box chooses it. <br>35. A plain card must never look like a Text item. It always has its underline and its curve. A Text item never has an underline. VoiceOver must read a plain card as a card joined to its parent. <br>36. When a card's place changes, its look must change with a 0.15-second cross-fade. Its size and place must not change. Looks must stay after brainstorm mode ends and after a restart. <br>37. The look rule and the strong fills must live in the Rust core, as `board_map_looks` and `board_branch_tone`, with tests. A test must check white words at 4.5 to 1 on every fill. It must also check each line tone at 3 to 1 on its board. |
+| **Error States & Messages** | 1. [422 InvalidInput] wb_bad_arrow_shape — "An arrow's shape must be empty or 'curve'." — The writer drops the shape or uses "curve". Nothing is saved. <br>2. [422 InvalidInput] wb_board_full — "This board is full. It holds at most 800 items." — No card or curve is added. Typing stays in the card. <br>3. [422 InvalidInput] wb_out_of_range — "Positions must be whole numbers from -100,000 to 100,000." — The map layout passed the edge. No card is added and nothing moves. <br>4. [500 Storage] any — "Your change couldn't be saved. Try again." — The card keeps its words and size on screen, so nothing is lost. <br>5. [422 InvalidInput] wb_bad_collapse — "Only notes can be collapsed." — Nothing is saved. <br>6. [409 Conflict] wb_version_clash — "This item was just changed somewhere else. It now shows the newest version." — The board reloads with the saved places. The map lays out again at the person's next change. |
+| **Edge Cases** | 1. An item outside the map sits where a new card should go. This is open question Q12. The advice is that the card lands there anyway. <br>2. The board holds 799 items: Return or Tab needs two slots, so nothing is added. <br>3. A child is dragged away from its place. Its curve follows during the drag, from the parent's right edge to the child's left edge. Where it settles is open question Q13. <br>4. The parent is removed: its curves go with it (OB-WB-2-BE AC 4). Each child becomes the centre card of its own map, so Return on it acts like Tab. <br>5. Two curves end on one card: the older curve's start is the parent (Q9, decided). The newer curve still draws, but the layout skips it. <br>6. A straight arrow ends on a card: it does not make a parent. <br>7. A card's words grow after other cards sit beside or under it: every other card in the map moves to keep the gaps (Q11, decided). <br>8. An agent adds an arrow with the shape "curve": it draws as a curve, and the brainstorm keys treat it as a parent link. The app does not lay the map out on a reload. It lays out at the person's next change to that map. <br>9. The centre card is recoloured to a colour a child already uses: existing children keep their colours. The next child skips the new centre colour. <br>10. The person presses ⌘. while a new card is empty: typing ends, so the card and its curve are removed. <br>11. Curves form a loop, for example from an agent. Cards in a loop with no centre card stay where they are. The layout always ends. <br>12. Tab on a collapsed card: the card expands first, then the new child starts. <br>13. A chosen card is hidden by a collapse: it is dropped from the choice. <br>14. The last child of a collapsed card is removed: the toggle goes away. The saved flag stays but does nothing. <br>15. A centre card is removed: each child becomes a centre card with a note fill. Their children become pills. Nothing moves until the person's next change. <br>16. An agent adds a curve into a centre card: that card becomes a pill or a plain card. Its saved data stays the same. <br>17. A branch card is recoloured white: its pill turns grey #55525c, and its curve uses the plain ink. <br>18. A themed project tints the board: every underline and curve must still keep 3 to 1 on the darkest theme board. |
+| **Post-conditions** | 1. Every idea typed is a saved card, joined to its parent by a saved curve. <br>2. Each map card's saved size fits its words. Its saved place follows R-WB-13. <br>3. Each card's collapsed state is saved. |
+
+**System Logic.** Swift measures the words and works out the card size, because Swift owns the fonts. The Rust core owns every map rule. That means the arrow shape check, the parent lookup, the branch colour and the map layout. Swift passes in each card's size and collapsed flag. The core gives back every card's new place. Swift draws the curves and toggles, and glides cards to their places. The core also says each card's look, and gives each colour's strong fill and line tones. Swift draws the look it is given. Return or Tab sends the card and its curve in one `add_board_items` call. So they save together. The words, size and moved places then save in one `update_board_items` call.
 
 ---
 
@@ -348,13 +388,14 @@ Human QA impact:
 | OB-WB-2-BE | rule edges, version clash, all-or-none batches | Rust unit tests, plus `openboard` command runs against a /tmp store |
 | OB-WB-3-BE | tool list, temporary names, no MCP removal | Rust unit tests for MCP messages, plus command runs |
 | OB-WB-4-BE | round trip, old file import, dropped arrows | Rust unit tests, sample data import test |
-| OB-WB-5-FE | tab, empty hint, zoom limits, light and dark | `tools/snap.sh` shots, manual check on the built app |
+| OB-WB-5-FE | tab, empty hint, zoom limits with a hard stop on pinch (R-WB-14), light and dark | `tools/snap.sh` shots, manual check on the built app |
 | OB-WB-6-FE | each tool, move, resize, multi-choose, section move | manual check on the built app with a /tmp store |
 | OB-WB-7-FE | arrow joins, follow on move, labels | manual check on the built app |
 | OB-WB-8-FE | live agent change, clash message | manual check with the app and the command on one /tmp store |
-| OB-WB-9-FE | keyboard flow, note and arrow saved together, empty note removed | manual check on the built app |
+| OB-WB-9-FE | keyboard flow, note and curve saved together, empty note removed | manual check on the built app |
 | OB-WB-10-FE | look in light and dark, snapping, Reduce Motion, frame rate | `tools/snap.sh` shots, Instruments frame timing on an 800 item board |
 | OB-WB-11-FE | grid order and columns, all-or-none save | manual check on the built app, plus a Rust test of the batch move |
+| OB-WB-12-FE | curve shape rule, card fit, centred words, Return and Tab links, branch colours, map layout, collapse, dark-mode curves, card looks by place, strong fill contrast | Rust tests for the arrow shape, parent lookup, branch colour, map layout, collapsed flag, card looks and tone contrast. Manual check on the built app, with VoiceOver for the toggle. `tools/snap.sh` light and dark shots of a map. |
 
 ---
 
@@ -370,9 +411,19 @@ Human QA impact:
 | 6 | App and agent change the same note at once | Saved version wins, message shows | OB-WB-8-FE AC 4 |
 | 7 | Delete the project | Board goes with it, warning names the whiteboard | OB-WB-1-BE AC 4 |
 | 8 | Import a version 8 backup | Import works, boards are empty | OB-WB-4-BE AC 5 |
-| 9 | Type five ideas in brainstorm mode with Return | Five notes in a column, all saved | OB-WB-9-FE AC 3 |
+| 9 | Type five ideas in brainstorm mode with Return | The first is the centre. The other four stand in one column to its right, each joined by a curve | OB-WB-9-FE AC 3, OB-WB-12-FE AC 8 and 10 |
 | 10 | Tidy Up seven scattered notes | Three columns, reading order kept | OB-WB-11-FE AC 2 |
 | 11 | Pinch zoom with the pointer on a corner note | That note stays under the pointer | OB-WB-10-FE AC 4 |
+| 12 | Build a "Keyhub" map: Backend, Mobile and Frontend, then Authentication under Frontend | "Keyhub" stays a yellow note. Backend, Mobile and Frontend are peach, pink and green pills with white words. Authentication is plain words on a green underline. Every link is a curve | OB-WB-12-FE AC 8, 11, 13 |
+| 13 | Type a long idea into a new card | The card grows to 240 points wide, then grows taller | OB-WB-12-FE AC 6 |
+| 14 | Recolour "Frontend" purple, then press Tab on it | Frontend is a purple pill. The new child sits on a purple underline. Authentication stays green | OB-WB-12-FE AC 14 |
+| 15 | Pinch past 400% and past 10% | Zoom stops hard at each limit, with no stretch | R-WB-14 |
+| 16 | Make "Backend" two lines long | The other cards move to keep 12-point gaps. The column stays centred on "Keyhub" | OB-WB-12-FE AC 17, 18 |
+| 17 | Click the toggle on "Frontend", then restart | "Authentication" stays hidden. The toggle shows 1 | OB-WB-12-FE AC 23 to 25 |
+| 18 | Press ⌘/ on "Frontend" with VoiceOver on | VoiceOver reads "Expand Frontend, 1 hidden card" | OB-WB-12-FE AC 26, 27 |
+| 19 | Leave brainstorm mode and switch to dark mode | Every link is still a curve, in a lighter branch shade | OB-WB-12-FE AC 4, 28 |
+| 20 | Remove "Keyhub" from the map in seed 12 | Each pill turns into a note. "Authentication" turns into a green pill. No card moves | OB-WB-12-FE AC 36, edge case 15 |
+| 21 | Choose "Authentication", then hover it and add a Text item beside it | A blue ring sits round its words and underline. The Text item has no underline | OB-WB-12-FE AC 34, 35 |
 
 ---
 
@@ -395,7 +446,7 @@ Human QA impact:
 | **Cookie attrs** | N/A. There is no web layer. |
 | **Throttles** | None. One person and their agents. Batches are capped at 50 items a call. |
 | **API response envelope** | N/A for HTTP. Tool results use the same JSON shape the existing task tools use. |
-| **Error code constants** | `CoreError` in `core/src/error.rs`. New kind `Conflict`. Codes: wb_project_missing, wb_store_newer, wb_version_clash, wb_text_too_long, wb_name_too_long, wb_bad_colour, wb_bad_size, wb_out_of_range, wb_board_full, wb_bad_arrow, wb_item_missing, wb_too_many, wb_remove_unconfirmed, wb_import_bad_item, wb_import_newer, wb_load_failed. |
+| **Error code constants** | `CoreError` in `core/src/error.rs`. New kind `Conflict`. Codes: wb_project_missing, wb_store_newer, wb_version_clash, wb_text_too_long, wb_name_too_long, wb_bad_colour, wb_bad_size, wb_out_of_range, wb_board_full, wb_bad_arrow, wb_item_missing, wb_too_many, wb_remove_unconfirmed, wb_import_bad_item, wb_import_newer, wb_load_failed, wb_bad_arrow_shape, wb_bad_collapse. |
 | **Permissions** | None. Anyone who can open the file can change the board, as with tasks. |
 | **Project decisions honored** | Rules live in `core/` with tests. Never test on the real data file. MCP offers no delete. Every action has a menu item and a shortcut. |
 
@@ -403,7 +454,7 @@ Human QA impact:
 
 ## Notes (skill rule — max 3 items)
 
-1. Open decisions for Mclord, each with a recommendation. Q1: Undo (⌘Z) is not in Version 1. Recommend shipping without it, since the app has no undo today. Q2: Linux gets no whiteboard in Version 1. Recommend a follow-up. Q3: Keep our upgrade step apart from Igor's numbered list, with its own counter. Recommend yes, so his future steps merge cleanly. Q4: Zoom to Fit shortcut. Recommend ⇧⌘0. Q5: Cap pen points per board. Recommend 200,000, about 2.4 MB, to keep the one-second load. Q6: Take Pixel's screen rules from the Design Brief. They cover tool shortcuts, default sizes, delete prompts and keyboard use. They also add a two-second yellow ring on agent changes, and a character count from 3,800. Q7: Only one message shows at a time, and a newer one replaces the older. Recommend yes. Q8: Keep a board's place and zoom after a restart. Pixel says yes, Blueprint says session only. Recommend yes.
+1. Open decisions for Mclord, each with a recommendation. Q1: Undo (⌘Z) is not in Version 1. Recommend shipping without it, since the app has no undo today. Q2: Linux gets no whiteboard in Version 1. Recommend a follow-up. Q3: Keep our upgrade step apart from Igor's numbered list, with its own counter. Recommend yes, so his future steps merge cleanly. Q4: Zoom to Fit shortcut. Recommend ⇧⌘0. Q5: Cap pen points per board. Recommend 200,000, about 2.4 MB, to keep the one-second load. Q6: Take Pixel's screen rules from the Design Brief. They cover tool shortcuts, default sizes, delete prompts and keyboard use. They also add a two-second yellow ring on agent changes, and a character count from 3,800. Q7: Only one message shows at a time, and a newer one replaces the older. Recommend yes. Q8: Keep a board's place and zoom after a restart. Pixel says yes, Blueprint says session only. Recommend yes. Q9 was decided by Mclord on 08/12/2026. When two curves end on one card, the older curve's start is the parent. The lookup lives in the Rust core, with a test. Q10 is decided. A note fits its words when it is part of a map, or was made in brainstorm mode. Part of a map means a curve starts or ends on it. A lone card made in brainstorm mode is remembered until the app quits. Q11 is decided. When a card changes size, its map's other cards move to keep the gaps (R-WB-13). This replaces the earlier advice. Q12 is open. An item outside the map sits where a map card should go. Recommend the card goes there anyway, so the columns stay neat. Q13 is open. A person drags a card inside a map. Recommend it settles back into its column, in the order where it was dropped. Dragging the centre card moves the whole map. Q14 was decided by Mclord on 08/12/2026. Map cards take the MindMeister look, option B, by their place in the map (R-WB-16). Data does not change.
 2. The project delete warning in `ContentView.swift` line 333 and `ManageProjectsView.swift` line 72 must add "whiteboard" to its list. This is part of OB-WB-1-BE's join with the app.
 3. Board words are not searched by ⌘K in Version 1. This was assumed, not stated by Mclord.
 
@@ -415,7 +466,6 @@ Human QA impact:
 - Pictures, AI drawings and working mini web pages on the board.
 - Linking a note to a task.
 - Undo and redo.
-- An automatic mind-map layout, as in MindMeister. Tidy Up covers simple grids only.
 - Timers, voting and stamps, which are for group sessions.
 - Search of board words.
 - The Linux app.
@@ -427,7 +477,7 @@ Human QA impact:
 - DP1 approved: N/A in standalone SPEC4.
 - DP2 amended + approved: N/A in standalone SPEC4.
 - DA round 1: N/A in standalone SPEC4.
-- DP3 decisions adopted: none yet. Q1 to Q3 are open.
+- DP3 decisions adopted: Q9 to Q11, decided by Mclord on 08/12/2026. The other questions are open.
 - critique-and-revise: applied to the ticket split and the version rule.
 - Brainiac recall: 1 principle applied (edges, joins and weak evidence).
 - Template compliance: produced via `srs-functional` skill + Team Alpha conventions from `templates/SRS-TEMPLATE.md`.
@@ -442,3 +492,6 @@ Human QA impact:
 | 07/12/2026 | Added tickets 9 to 11 (brainstorm mode, look and motion, Tidy Up) and rule R-WB-09, after a look at MindMeister and FigJam. |
 | 07/12/2026 | Completeness check: Q6 to Q8 added from the Design Brief. Colour and size rules per kind, shape type, restack version, Merge over 800, one clash message, Q3 to Q5 added from the Architecture Plan. |
 | 07/12/2026 | Second completeness check: toolbar place, hint wording, screen-point snapping, momentum under Reduce Motion, 25% detail line, Tidy Up rows, save before glide and ⌃⌥T, from Design Brief G12 to G21 and Architecture Plan D4 to D6. |
+| 08/12/2026 | Added ticket OB-WB-12-FE (mind-map brainstorm) and rules R-WB-10 to R-WB-14, after Mclord compared brainstorm mode with MindMeister. R-WB-09 now covers Tidy Up only. OB-WB-9-FE AC 3, 5, 6 and 8 and edge cases 1 and 4 now point to the new behaviour. OB-WB-5-FE AC 3 names the hard zoom stop. Added Q9 to Q11, QA rows and seed cases 12 to 15. |
+| 08/12/2026 | Mclord's answers. Q9 to Q11 are decided. R-WB-10 keeps curves after brainstorm mode and sets dark-mode shades. R-WB-11 centres words and fits any map card. R-WB-13 is now a full map layout, so cards move to keep their gaps. New rule R-WB-15 adds collapse, saved on the card, with ⌘/. OB-WB-12-FE gains AC 16 to 29, errors 5 and 6, and edge cases 11 to 14. The parent lookup and map layout move into the Rust core. Removed the old out-of-scope line on re-layout. Added Q12, Q13 and seed cases 16 to 19. |
+| 08/12/2026 | Mclord chose the MindMeister card look, option B (Q14). New rule R-WB-16 sets the three looks and the strong fills. R-WB-10, R-WB-11 and R-WB-15 now place curve ends, words and toggles on a plain card's underline. OB-WB-12-FE gains AC 30 to 37 and edge cases 15 to 18. AC 16 and AC 22 now cover plain cards. Seed cases 12 and 14 changed, and 20 and 21 are new. Data does not change. |

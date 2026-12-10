@@ -5,10 +5,10 @@ Feature: Project Whiteboard
 Spec ID: OB-WB-001
 Produced by: Blueprint
 Execution mode: standalone
-Input artifacts: revised SRS (blueprint/project-whiteboard-srs.md). Design Brief (pixel/project-whiteboard-design-brief.md). Product Journey (documents/features/product-journeys/plan-a-project-on-the-whiteboard.md), no API contract yet (fresh feature). The QA Context Pack path in the SRS does not exist. The Product Journey stands in for it.
+Input artifacts: revised SRS (blueprint/project-whiteboard-srs.md), including OB-WB-12-FE and R-WB-10 to R-WB-15 from 08/12/2026. Mclord's answers to Q9 to Q11 and his collapse request. Mclord's card look decision of 08/12/2026 (option B, SRS R-WB-16). Design Brief (pixel/project-whiteboard-design-brief.md). Product Journey (documents/features/product-journeys/plan-a-project-on-the-whiteboard.md), no API contract yet (fresh feature). The QA Context Pack path in the SRS does not exist. The Product Journey stands in for it.
 Status: READY
 Next gate: Flash SPEC4 Completeness Check
-Evidence: documents/PROJECT_MAP.md, CLAUDE.md, AGENTS.md, core/src/db.rs, core/src/store.rs, core/src/error.rs, core/src/model.rs, core/src/agent.rs, core/src/transfer.rs, core/src/lib.rs, core/Cargo.toml, Sources/OpenBoard/AppModel.swift, Sources/OpenBoard/AppCommands.swift, Sources/OpenBoard/Presentation.swift, Sources/OpenBoard/ProjectView.swift, Sources/OpenBoard/SidebarView.swift, Sources/OpenBoard/ContentView.swift, Sources/OpenBoard/DataTransfer.swift, linux/src/main.rs, samples/sample-data.json, Package.swift, Sources/OpenBoard/Markdown.swift, Sources/OpenBoard/SpacePager.swift, Sources/OpenBoard/Testing/, pixel/project-whiteboard-design-brief.md, xcrun xctrace list templates
+Evidence: documents/PROJECT_MAP.md, CLAUDE.md, AGENTS.md, core/src/db.rs, core/src/store.rs, core/src/error.rs, core/src/model.rs, core/src/agent.rs, core/src/transfer.rs, core/src/lib.rs, core/Cargo.toml, Sources/OpenBoard/AppModel.swift, Sources/OpenBoard/AppCommands.swift, Sources/OpenBoard/Presentation.swift, Sources/OpenBoard/ProjectView.swift, Sources/OpenBoard/SidebarView.swift, Sources/OpenBoard/ContentView.swift, Sources/OpenBoard/DataTransfer.swift, linux/src/main.rs, samples/sample-data.json, Package.swift, Sources/OpenBoard/Markdown.swift, Sources/OpenBoard/SpacePager.swift, Sources/OpenBoard/Testing/, pixel/project-whiteboard-design-brief.md, xcrun xctrace list templates, core/src/whiteboard.rs, Sources/OpenBoard/AppModel+Whiteboard.swift, Sources/OpenBoard/AppKit/BoardCanvasView.swift, Sources/OpenBoard/AppKit/BoardPainter.swift
 
 REQUIRED SKILLS USED
 --------------------
@@ -18,7 +18,7 @@ REQUIRED SKILLS USED
 - architecture-plan — PASS — sections produced: minimal/full/security/scalability/performance/failure modes
 - four-lens-architecture-check — PASS — decisions checked: 21, blockers: none
 - minimal-architecture-check — PASS — new files justified: 6, reused/extended: 17
-- numeric-oracle-check — PASS — numeric oracles: computed 15 / TBD 0
+- numeric-oracle-check — PASS — numeric oracles: computed 19 / TBD 0
 - voice — PASS — voice-check.py on the saved file: 0 findings
 
 CONTRACT CHECK
@@ -123,7 +123,7 @@ Each change runs inside one locked save step. Either the whole change lands, or 
 
 **The fix.** Our steps never enter `MIGRATIONS`. They use their own counter in their own table.
 
-1. `whiteboard.rs` holds its own list, `STEPS`, with one step today: `create_board_items`.
+1. `whiteboard.rs` holds its own list, `STEPS`. It has two steps: `create_board_items`, then `add_board_collapsed` for OB-WB-12-FE.
 2. The counter is one row in `fork_schema`, named `whiteboard`.
 3. `ProjectStore::open` calls `whiteboard::prepare` right after `db::prepare`. That is a one-line change.
 4. `whiteboard::prepare` reads the counter, then runs each missing step in its own save step.
@@ -185,6 +185,14 @@ CREATE INDEX board_item_by_from ON board_item (from_id);
 CREATE INDEX board_item_by_to ON board_item (to_id);
 ```
 
+**Step 2, `add_board_collapsed`.** This saves the collapse state (SRS R-WB-15). It is the second entry in `STEPS`, so the `whiteboard` counter in `fork_schema` goes from 1 to 2. It runs in its own save step, like step 1.
+
+```sql
+ALTER TABLE board_item ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1));
+```
+
+Every old row reads as not collapsed. A fork build that knows only step 1 sees counter 2. It refuses the file with the `wb_store_newer` message. Igor's app ignores the column.
+
 **Proposed Table Properties**
 
 | Table | Column | Type | Constraints | Index | Why |
@@ -201,6 +209,7 @@ CREATE INDEX board_item_by_to ON board_item (to_id);
 | board_item | points | TEXT | JSON pairs, 2 to 4,000 for pen | none | R-WB-05 |
 | board_item | from_id, to_id | TEXT | arrows only, cascade on item delete | `board_item_by_from`, `board_item_by_to` | OB-WB-2-BE AC 4, R-WB-08 |
 | board_item | version | INTEGER | not null, at least 1 | none | R-WB-06 |
+| board_item | collapsed | INTEGER | not null, 0 or 1, default 0. Engine allows 1 on notes only. | none | R-WB-15, OB-WB-12-FE AC 25. Added by step 2. |
 | fork_schema | name | TEXT | primary key | primary key | Our own upgrade counter |
 | fork_schema | version | INTEGER | not null | none | OB-WB-1-BE AC 1 and `wb_store_newer` |
 
@@ -214,9 +223,9 @@ CREATE INDEX board_item_by_to ON board_item (to_id);
 |---|---|---|
 | `BoardItemKind` (enum) | Note, Shape, Text, Section, Arrow, Pen | OB-WB-1-BE AC 3 |
 | `BoardPoint` | `x: i64`, `y: i64`, written as `[x, y]` in JSON | R-WB-05 |
-| `BoardItem` | id, project_id, kind, x, y, width, height, text, color, shape, points, from_id, to_id, z, version | OB-WB-1-BE AC 3 |
-| `NewBoardItem` | ref_name, kind, x, y, width, height, text, color, shape, points, from, to | OB-WB-2-BE AC 1, OB-WB-3-BE AC 4 |
-| `BoardItemChange` | id, version, and optional x, y, width, height, text, color, shape, points | OB-WB-2-BE AC 2 |
+| `BoardItem` | id, project_id, kind, x, y, width, height, text, color, shape, points, from_id, to_id, z, version, collapsed | OB-WB-1-BE AC 3, R-WB-15 |
+| `NewBoardItem` | ref_name, kind, x, y, width, height, text, color, shape, points, from, to, collapsed (default false) | OB-WB-2-BE AC 1, OB-WB-3-BE AC 4 |
+| `BoardItemChange` | id, version, and optional x, y, width, height, text, color, shape, points, collapsed | OB-WB-2-BE AC 2, R-WB-15 |
 
 Arrow ends can't change after an arrow is made. The SRS never asks for it. To move an arrow, remove it and draw a new one.
 
@@ -295,7 +304,7 @@ The repo rule says rules live in `core/` with a test. `Package.swift` has no Swi
 
 Both are `#[uniffi::export]` free functions. A box is a small record: id, x, y, width and height. Only boxes cross into Rust, never the 3,200,000 pen points.
 
-**Free spot.** This runs each time brainstorm mode adds a note.
+**Free spot.** This ran each time brainstorm mode added a note. OB-WB-12-FE replaces it with the map layout, so `board_free_spot` goes away. See "Mind-Map Brainstorm" further down.
 
 1. Below starts at the current note's left edge, 24 points under it.
 2. Right starts at its top edge, 64 points to its right.
@@ -431,6 +440,7 @@ A lowercase `add`, `edit`, `restack` or `remove` after `board` is a sub-command.
 
 - `VERSION` in `transfer.rs` goes from 8 to 9. Its comment gains "version 9 whiteboards".
 - `ExportFile` gains `#[serde(default)] board_items: Vec<BoardItem>`. Files from version 8 and older read as empty boards.
+- `BoardItem.collapsed` is `#[serde(default)]`. A version 9 file without it reads as not collapsed. The build is unreleased, so this needs no file version change.
 - Export calls `whiteboard::export_items(connection, only)`. A one-project export keeps only that board (OB-WB-4-BE AC 2).
 - `validate` calls `whiteboard::check_file(&file)`. It runs every shared rule on every item. It also checks that ids are unique and no board passes 800. A failure gives `wb_import_bad_item` and saves nothing.
 - Replace adds `DELETE FROM board_item;` at the front of its delete list.
@@ -492,6 +502,7 @@ The repo rule says loaded arrays are written only in `AppModel.swift`. Swift ext
 | Select All | `⌘A` | Board only when the canvas has focus |
 | Remove | Delete | Off while a text field has focus (OB-WB-6-FE edge case 4) |
 | Brainstorm | `⌘.` | In the View menu (OB-WB-9-FE AC 1) |
+| Collapse Branch, Expand Branch | `⌘/` | Whiteboard menu. Acts on the current card. Free today, and text fields don't use it. Greyed out when the card has no children (OB-WB-12-FE AC 26). |
 | Tidy Up | from the Design Brief | Greyed out with fewer than two movable items (OB-WB-11-FE AC 6) |
 
 The "Remove this section?" prompt is a new thing shown over the window. By repo rule it needs a `Presentation` case, so it closes any other sheet.
@@ -597,7 +608,7 @@ The note and its arrow go in one `add_board_items` call. The engine saves both o
 
 When typing ends on an empty new note, one `remove_board_items` call takes it. Its arrow goes with it through the database cascade (AC 8).
 
-The new note copies the current note's colour and size (AC 6). The view then glides to keep it on screen (AC 7). With Reduce Motion on, it jumps instead.
+OB-WB-12-FE changes this table. Return and Tab now add a card joined by a curve. The card fits its words and takes a branch colour. See the next section but one. The view then glides to keep it on screen (AC 7). With Reduce Motion on, it jumps instead.
 
 `isBrainstorming` hides the sidebar and the project header. The floating toolbar stays (AC 2). Changing project, including with `⌃1` to `⌃9`, sets it to false first (edge case 3). It lives only in memory, so a restart forgets it (AC 10).
 
@@ -615,6 +626,83 @@ No new engine storage is needed.
 6. On `Conflict` nothing has moved. The board reloads and shows the clash message (error 1, edge case 2).
 
 The plan saves first and glides after. That way a clash is known before anything moves. See question 4 below.
+
+### Mind-Map Brainstorm (OB-WB-12-FE)
+
+This change turns brainstorm mode into a mind map that lays itself out. The rule of thumb is simple. The engine owns every rule that a test can check with numbers. Swift owns fonts, drawing and motion.
+
+**Where each rule lives.**
+
+| Rule | Lives in | Tested by |
+|---|---|---|
+| Arrow shape is empty or "curve" (R-WB-10) | `check` in `core/src/whiteboard.rs` | Rust test |
+| Collapsed only on notes (R-WB-15) | `check` in `core/src/whiteboard.rs` | Rust test |
+| Collapsed flag saved | `collapsed` column, upgrade step 2 | Rust test |
+| Parent lookup, older curve wins (Q9) | `board_map_parents` in `core/src/whiteboard.rs` | Rust tests |
+| Branch colour (R-WB-12) | `board_branch_color` in `core/src/whiteboard.rs` | Rust test |
+| Card look by place: centre, branch or plain (R-WB-16) | `board_map_looks` in `core/src/whiteboard.rs` | Rust tests |
+| Strong fill and line tones per colour (R-WB-16) | `board_branch_tone` in `core/src/whiteboard.rs` | Rust contrast test |
+| Map layout: every place, from sizes, collapsed flags and gaps (R-WB-13) | `board_map_layout` in `core/src/whiteboard.rs` | Rust tests |
+| Measuring words, card size, centred words (R-WB-11) | Swift, `AppModel+Whiteboard.swift` | Hand check, UAT |
+| Drawing curves, looks, underlines, highlight boxes and toggles | Swift, `BoardCanvasView.swift` and `BoardPainter.swift` | Hand check, snapshots |
+| Gliding cards to new places | Swift, `BoardCanvasView.swift` | Hand check |
+
+**What lives in the Rust core (`core/src/whiteboard.rs`).**
+
+1. **Arrow shape check (R-WB-10).** `check` today refuses any shape on a non-shape item. Arrows now take `""` or `"curve"`. Any other arrow shape fails with "An arrow's shape must be empty or 'curve'." Notes, text, sections and pen lines keep the old refusal. Updates go through the same `check`. Export and import call it too, so curves round trip. A curve is saved data, so it stays a curve after brainstorm mode and after a restart.
+2. **Collapsed check (R-WB-15).** `check` refuses `collapsed` on anything but a note. The message is "Only notes can be collapsed." with the code `wb_bad_collapse`. Every writer passes through it: the app, the command, MCP and import.
+3. **Parent lookup (Q9).** The lookup is `board_map_parents(links: Vec<MapLink>) -> Vec<MapParent>`. A `MapLink` holds an arrow's id, from_id, to_id, shape and z. Straight arrows are skipped. For each card, the curve with the lowest z wins. New items always get the top z, so the lowest z is the curve added first. Only Bring to Front or Send to Back on a curve can change this. It reads no data and saves nothing.
+4. **Branch colour pick (R-WB-12).** `board_branch_color(centre: String, used: Vec<String>) -> String`. It builds the order yellow, peach, pink, green, blue, purple, minus the centre colour. It returns the first colour not in `used`. When all are used, it returns the colour at `used.len()` modulo the list length.
+5. **Map layout (R-WB-13).** `board_map_layout(cards: Vec<MapCard>, links: Vec<MapLink>) -> Result<Vec<MapPlace>, CoreError>`. A `MapCard` holds id, x, y, width, height and collapsed. A `MapPlace` holds id, x, y, parent_id, children, descendants and hidden. The steps follow.
+
+**How the layout works.**
+
+1. It finds parents with `board_map_parents`. A card with children and no parent is a centre card. It keeps its place.
+2. Children keep their top-to-bottom order, by current y. A tie goes to the older curve. A new card sits last.
+3. A card's band height is its own height when it is collapsed or has no children. Otherwise it is the larger of its own height and its children's bands plus 12 between each.
+4. The column of children starts 48 points right of the parent's right edge. Its top is the parent's y plus half of (parent height minus column height). That half is rounded down.
+5. Each child sits in its band. Its top is band top plus half the spare height, rounded down.
+6. Every card under a collapsed card gets `hidden` true and keeps its saved place. `descendants` counts the whole subtree, hidden or not. The toggle label uses it.
+7. A card in a curve loop with no centre card keeps its place. Each card is placed at most once, so the layout always ends.
+8. Any place past 100,000 fails the whole call with the `wb_out_of_range` text. Nothing moves.
+
+6. **Card looks (R-WB-16).** `board_map_looks(links: Vec<MapLink>) -> Vec<MapLook>`. A `MapLook` holds an id and a look: `Centre`, `Branch` or `Plain`. It calls `board_map_parents`, then counts each card's steps up to a card with no parent. Zero steps gives `Centre` and one gives `Branch`. Two or more give `Plain`. A card in a loop with no centre card is `Centre`. Cards with no curve are left out, so they draw as plain notes. It saves nothing, so it runs on every board load, not only after a layout.
+7. **Branch tones (R-WB-16).** `board_branch_tone(color: String) -> BranchTone`. A `BranchTone` holds three hex strings: `fill`, `line_light` and `line_dark`. The table is in the Design Brief, revision 5. White gives fill `#55525c` and the plain inks as lines. Any other name fails like R-WB-03. One test works out WCAG contrast in Rust. It checks white on every fill at 4.5 to 1. It checks `line_light` on `#dad6df` at 3 to 1. It checks `line_dark` on `#3e3b42` at 3 to 1.
+
+Each of the seven is `#[uniffi::export]` and gets Rust tests (see Testing Plan). The whole map is at most 800 cards, so one layout is a few thousand sums. Swift can call it on every size change.
+
+**What stays in Swift.**
+
+1. **Words to size (R-WB-11).** Swift measures the words with the 14-point medium font. The text may be up to 216 points wide, which is 240 minus two 12-point pads. Width is the measured width plus 24, held between 120 and 240. Height is the measured height plus 24, rounded up, at most 4,000. Words draw centred across and down.
+2. **Which notes fit (Q10).** A note fits when a curve starts or ends on it. `AppModel+Whiteboard.swift` also keeps a set of card ids made in brainstorm mode, for this run of the app. Every other note keeps its size.
+3. **Running the layout.** After each of the person's own map changes, Swift calls `board_map_layout`. Those changes are adds, removals, size changes, collapses, expands and finished drags. It compares each new place with the saved one. The changed cards glide there over the Design Brief's timing. With Reduce Motion on, they jump. A reload from another writer does not run the layout, so the app never fights an agent.
+4. **Drawing the curve.** `BoardCanvasView.arrowPath` gains a curve form. Start is the right side of the parent's toggle. End is the middle of the child's left edge. For a `Plain` child, the end is the left end of its underline, at the card's bottom. Let `d` be half the gap across, but at least 24. The first control point sits `d` right of the start, level with it. The second sits `d` left of the end, level with it. No head is drawn. Hit tests stroke the path 8 points wide. Curves under a collapsed card are not drawn.
+5. **Curve colour.** A curve takes the branch colour of the card it ends on. It uses `line_light` or `line_dark` from `board_branch_tone`, so no hex values live in Swift. Each keeps 3 to 1 contrast with its board.
+6. **The toggle.** A small round control sits just right of a parent's right edge. It is level with the middle, or with the underline on a `Plain` card. Open, it shows a hollow circle. Collapsed, it shows the `descendants` count. A click flips `collapsed` and does not choose the card. Its VoiceOver label is "Collapse Frontend, 1 card" or "Expand Frontend, 1 hidden card".
+7. **Hard zoom stop (R-WB-14).** `magnify(with:)` clamps each pinch step to `BoardEditor.zoomRange` before it is applied.
+8. **Drawing the looks (R-WB-16).** `BoardPainter` draws a `Centre` card as a note. It draws a `Branch` card as a pill in `fill`, with white words. The pill's corners are half its height, up to 20. A `Plain` card has no fill or shadow. Its words sit 6 points above a full-width underline in the line tone. All three use the saved size, so a look change moves nothing. A changed look cross-fades over 0.15 seconds.
+9. **Plain card highlight box.** Selection, hover and the agent ring draw round a highlight box. It spans the card's width, from 10 points below its top to its bottom. Its corners are 8 points. Selection uses fixed `#0a5fd1` light and `#5ea2ff` dark. The system accent is too faint on the light board. The agent ring uses `#8a6500` light and `#ffd63b` dark, on every item. Map cards show no resize handles.
+10. **Tones on a themed board (Shield F1).** A theme tints the page behind the board, so fixed tones can drop under their bar. `board_tones(backdrop, dark)` in the Rust core takes every colour the board can show. It returns each line tone, the plain words, and the selection, agent, centre and focus rings. Each tone keeps its design colour when that reads on every board colour. If not, it steps 2% at a time toward black in light mode, or white in dark mode. Lines and rings need 3 to 1. Words need 4.5 to 1. Swift works out the board colours from the window colour, the theme wash and the grain. It also reads the real page behind the board. That happens 0.35 seconds after a theme, mode or size change. It hides the board's layers for one off-screen drawing and reads 20 small patches. Both sets go to `board_tones`.
+11. **Toggle focus and the fold motion.** Tab moves from a map card onto its toggle, then on to the next item. Shift-Tab walks back. A focused toggle shows a 2-point ring, 2 points out, in the focus tone. Space folds or unfolds it. A collapse shrinks each hidden card and line onto its toggle as it fades. It ends at 5% size after 0.2 seconds. An expand grows them back out. With Reduce Motion they only fade, over 0.15 seconds.
+
+**Key flow.**
+
+| Action | Calls, in order |
+|---|---|
+| Tab | `update_board_items` for this card's words and size. A layout run with the new card (ref `new`, 120 by 40) as the last child of this card. Colour from `board_branch_color` if this is a centre card, else this card's colour. Then one `add_board_items` call with the card at its laid-out place and a curve from this card to `new`. Other cards glide but are not saved yet. |
+| Tab on a collapsed card | As Tab, with `collapsed` false in the same `update_board_items` call. |
+| Return, card has a parent | As Tab, but the new card is the last child of this card's parent. |
+| Return, card with no parent | Exactly as Tab (AC 10). |
+| Typing changes the size | A layout run. The changed cards glide. Nothing saves. |
+| Typing ends | One `update_board_items` call with the words, the size and every moved place. |
+| Esc, or ⌘., on an empty new card | One `remove_board_items` call. The curve goes with it through the database cascade. A layout run puts the others back, then their places save. |
+| Toggle click or `⌘/` | A layout run with the flipped flag. One `update_board_items` call with `collapsed` and every moved place. |
+
+The card and its curve go in one add call. So they save together or not at all (AC 9). Moved places save in the same update call as the change that caused them (AC 19). A clash or failure there reloads the board. The saved places then show, and the next change lays the map out again. Places are derived from the tree, so nothing is lost.
+
+**Agent side.** The `add_board_items` tool's `shape` list in `core/src/agent.rs` gains `curve`, with a note that it is for arrows. The add and edit tools gain `collapsed`, for notes only. `AGENTS.md` says both in one line each (AC 15).
+
+---
 
 ### Design Brief Side Notes
 
@@ -689,9 +777,26 @@ Every test uses an in-memory store or a file under `/tmp/openboard-test-{id}/`. 
 | `one_bad_item_saves_nothing_in_a_batch` | OB-WB-2-BE AC 8, edge case 5 |
 | `arrows_must_join_two_items_on_one_board` | R-WB-08, OB-WB-2-BE edge case 4 |
 | `two_writers_on_one_file_clash_cleanly` | R-WB-06 across connections, `data_version` changes |
-| `free_spot_below_and_right_keep_the_gaps` | R-WB-09, OB-WB-9-FE AC 3, 5 |
-| `a_taken_spot_moves_further_down_or_right` | OB-WB-9-FE edge case 1 |
-| `free_spot_past_the_edge_is_refused` | R-WB-04 |
+| `a_first_child_sits_48_right_and_level` (replaces `free_spot_below_and_right_keep_the_gaps`) | R-WB-13, OB-WB-12-FE AC 11 |
+| `children_sit_12_apart_centred_on_the_parent` | R-WB-13, OB-WB-12-FE AC 8, 18 |
+| `a_growing_card_moves_the_rest_of_the_map` | OB-WB-12-FE AC 17, edge case 7 |
+| `subtrees_take_their_own_height_and_never_overlap` | OB-WB-12-FE AC 18 |
+| `a_collapsed_subtree_is_hidden_and_takes_no_room` | R-WB-15, OB-WB-12-FE AC 23, 24 |
+| `the_centre_card_never_moves` | R-WB-13 |
+| `a_curve_loop_is_left_in_place` | OB-WB-12-FE edge case 11 |
+| `a_layout_past_the_edge_is_refused` (replaces `free_spot_past_the_edge_is_refused`) | R-WB-04, OB-WB-12-FE error 3 |
+| `the_older_curve_is_the_parent` | Q9, OB-WB-12-FE AC 20, edge case 5 |
+| `straight_arrows_make_no_parent` | OB-WB-12-FE edge case 6 |
+| `only_notes_can_be_collapsed` | R-WB-15, OB-WB-12-FE error 5 |
+| `collapsed_is_saved_and_raises_the_version` | OB-WB-12-FE AC 25 |
+| `step_two_adds_collapsed_to_an_old_board` | Upgrade step 2, counter 2 |
+| `arrows_take_no_shape_or_a_curve` | R-WB-10, OB-WB-12-FE AC 2 |
+| `branch_colours_skip_the_centre_and_go_round` | R-WB-12, OB-WB-12-FE AC 13 |
+| `board_map_looks_follow_the_place_in_the_tree` | R-WB-16, OB-WB-12-FE AC 30, 37 |
+| `board_map_looks_shift_up_when_a_centre_card_goes` | OB-WB-12-FE AC 36, edge case 15 |
+| `board_map_looks_treat_a_loop_as_centre_cards` | R-WB-16, OB-WB-12-FE edge case 11 |
+| `board_branch_tone_keeps_words_and_lines_readable` | R-WB-16, OB-WB-12-FE AC 31, 32, 37 |
+| `board_branch_tone_refuses_an_unknown_colour` | R-WB-03, R-WB-16 |
 | `tidy_up_makes_a_square_grid_in_reading_order` | OB-WB-11-FE AC 1, 2, 3 |
 | `tidy_up_cells_fit_the_largest_item` | OB-WB-11-FE edge case 1 |
 | `tidy_up_past_the_edge_is_refused` | OB-WB-11-FE edge case 3 |
@@ -707,6 +812,10 @@ Every test uses an in-memory store or a file under `/tmp/openboard-test-{id}/`. 
 | `transfer.rs`: `dangling_arrows_are_dropped_and_counted` | OB-WB-4-BE AC 6 |
 | `transfer.rs`: `a_board_over_800_items_is_refused` | OB-WB-4-BE edge case 1 |
 | `transfer.rs`: `bundled_sample_data_imports` (extended) | OB-WB-4-BE AC 7 |
+| `transfer.rs`: `curve_arrows_round_trip` | R-WB-10 with OB-WB-4-BE AC 3 |
+| `transfer.rs`: `collapsed_cards_round_trip` | R-WB-15 with OB-WB-4-BE AC 3 |
+| `agent.rs`: `the_add_tool_lists_the_curve_shape` | OB-WB-12-FE AC 15 |
+| `agent.rs`: `the_edit_tool_takes_collapsed` | OB-WB-12-FE AC 15 |
 
 The SRS checks the FE tickets by hand. That runs on the built app with a `/tmp` store. AC 8 of OB-WB-10-FE also gets the two frame checks in "Measuring Smoothness". `tools/snap.sh` covers light and dark.
 
@@ -729,7 +838,18 @@ Each number below comes from an SRS rule by a shown formula.
 - Tidy Up columns: 7 items give ceil(2.65) = 3 columns and ceil(7 / 3) = 3 rows. With 2 or 4 items the grid has 2 columns, and with 5 it has 3.
 - Tidy Up places: seven 160 by 120 notes from (100, 200). Item 4 sits in column 1, row 1, at (100 + 184, 200 + 144) = (284, 344). Item 6 sits in column 0, row 2, at (100, 200 + 288) = (100, 488).
 - Free spot: from a 160 by 120 note at (0, 0), Return gives (0, 0 + 120 + 24) = (0, 144). Tab gives (0 + 160 + 64, 0) = (224, 0).
-- Free spot worst case: the smallest step is 24 + 24 = 48 points over a 200,000-point range. That is ceil(200,000 / 48) = 4,167 steps of up to 800 box tests each.
+- Map layout, one child: a 120 by 40 "Keyhub" at (0, 0). Its child sits at x = 0 + 120 + 48 = 168. Its top is 0 + floor((40 - 40) / 2) = 0, level with "Keyhub".
+- Map layout, three children of 40: the column is 3 x 40 + 2 x 12 = 144 tall. Its top is floor((40 - 144) / 2) = -52. "Backend" sits at y -52, "Mobile" at 0 and "Frontend" at 52.
+- A card grows: "Backend" goes from 40 to 57. The column is 57 + 40 + 40 + 24 = 161. Its top is floor((40 - 161) / 2) = -61. "Backend" moves to -61, "Mobile" to -61 + 57 + 12 = 8, and "Frontend" to 60.
+- Collapse: "Frontend" has two 40-point children, so its band is 40 + 12 + 40 = 92. The column is 40 + 40 + 92 + 24 = 196, with top -78. "Backend" sits at -78 and "Mobile" at -26. Collapsing "Frontend" makes its band 40. The column is 144 again, so "Backend" and "Mobile" move down 26.
+- Layout cost: each card is placed once, and each curve read once. At 800 cards that is a few thousand sums per run.
+- Branch colours: a yellow centre with no children gives peach. With peach, pink and green used, it gives blue. With all five used, 5 mod 5 = 0 gives peach. A white centre with all six used gives yellow.
+- Card looks: centre, child and grandchild give `Centre`, `Branch` and `Plain`. A great-grandchild is still `Plain`. Removing the centre makes the child `Centre` and the grandchild `Branch`.
+- Pill corners: a one-line pill is 41 tall, so its corner is min(41 / 2, 20) = 20. A 58-point pill also gets 20.
+- Plain card words: a 41-point card has 17 points of words. The underline sits at the bottom, and the words end 6 above it. So the words start 41 - 1.8 - 6 - 17 = 16.2 points down, about 16. The highlight box starts at 10, 6 above the words.
+- Tone contrast: white on green `#267a3c` is 5.34 to 1. White on yellow `#8a6500` is 5.33 to 1, the lowest. Yellow `#8a6500` on `#dad6df` is 3.72 to 1, the lowest light line. Blue `#74abff` on `#3e3b42` is 4.72 to 1, the lowest dark line.
+- Card fit: 120 = 96 + 2 x 12 at the narrowest. 240 = 216 + 2 x 12 at the widest. One 14-point line is about 17 points tall, so 17 + 24 = 41, about 40.
+- Free spot worst case (before OB-WB-12-FE): the smallest step is 24 + 24 = 48 points over a 200,000-point range. That is ceil(200,000 / 48) = 4,167 steps of up to 800 box tests each.
 - Slowest live update: an agent write just after a poll tick waits 1 s for the next tick. Then the board reload runs. Total = 1 s + reload time. OB-WB-8-FE AC 1 asks for 2 s, so a reload must stay under 1 s. That is the same budget as OB-WB-5-FE AC 7.
 
 ### Requirement Map
@@ -744,11 +864,16 @@ Each number below comes from an SRS rule by a shown formula.
 | OB-WB-6-FE | `AppModel+Whiteboard.swift` actions, write on release, `attemptBoard`, remove prompt |
 | OB-WB-7-FE | arrow adds through `add_board_items`, edge points drawn from item boxes |
 | OB-WB-8-FE | poll skip rule, `reloadBoard` scope, editor keeps its copy, clash message |
-| OB-WB-9-FE | `isBrainstorming`, `board_free_spot`, note plus arrow in one `add_board_items` call |
+| OB-WB-9-FE | `isBrainstorming`, `board_map_layout`, note plus curve in one `add_board_items` call |
 | OB-WB-10-FE | `BoardCanvasView` layer tree, `NSScrollView` zoom and glide, picture steps, detail line, snap lists, `FrameMeter` |
 | OB-WB-11-FE | `board_tidy_up`, one `update_board_items` batch, glide after save |
+| OB-WB-12-FE | `check` arrow shapes and collapsed, `board_map_parents`, `board_branch_color`, `board_map_layout`, `board_map_looks`, `board_branch_tone`, upgrade step 2, Swift word sizing, curve path and shades, toggle, glide, card plus curve in one `add_board_items` call |
 | R-WB-01 to R-WB-08 | `whiteboard::check`, plus the database links for R-WB-08 |
-| R-WB-09 | `board_free_spot` and `board_tidy_up` in `whiteboard.rs` |
+| R-WB-09 | `board_tidy_up` in `whiteboard.rs` |
+| R-WB-10, R-WB-12, R-WB-13 | `check`, `board_branch_color`, `board_map_parents` and `board_map_layout` in `whiteboard.rs`. Curve shades in `BoardPainter.swift`. |
+| R-WB-16 | `board_map_looks` and `board_branch_tone` in `whiteboard.rs`. Looks and highlight boxes drawn in `BoardPainter.swift` and `BoardCanvasView.swift`. |
+| R-WB-15 | `collapsed` column and step 2, `check`, `board_map_layout` hidden flags, the Swift toggle and `⌘/` |
+| R-WB-11, R-WB-14 | Swift word sizing in `AppModel+Whiteboard.swift`. The zoom clamp in `BoardCanvasView.magnify(with:)`. |
 | Error codes | `NotFound`, `InvalidInput`, `Storage`, `Import`, new `Conflict`. `wb_load_failed` is the Swift text for a `Storage` error on read. |
 
 ### Security
@@ -800,6 +925,13 @@ Each number below comes from an SRS rule by a shown formula.
 | The brainstorm note and arrow can't both fit | The engine refuses both. The full-board message shows. |
 | Tidy Up clashes with an agent | Nothing moves, because the save happens before the glide. |
 | Reduce Motion is switched on mid-session | The app sees the change and stops app-started glides at once. |
+| A brainstorm card and its curve can't both fit | The engine refuses both. The full-board message shows, and typing stays in the card. |
+| An older fork build imports a file with curves | Its `check` refuses the arrow shape, so the import changes nothing. The build is unreleased, so no file version bump. |
+| A card grows next to other cards | The layout moves every other card in the map to keep the gaps (SRS Q11). |
+| The save of moved places clashes or fails | The board reloads with the saved places. The next change lays the map out again. |
+| Curves form a loop | Cards in the loop keep their places. The layout ends, since each card is placed once. |
+| An older fork build opens a file after step 2 | It refuses with the `wb_store_newer` message and changes nothing. |
+| An agent adds a curve while the map is open | It draws at once. The map lays out at the person's next change, so the two writers never fight. |
 
 ### Files to Create / Modify
 
@@ -826,6 +958,13 @@ Each number below comes from an SRS rule by a shown formula.
 | `Sources/OpenBoard/AppCommands.swift` | Modify | Zoom, Duplicate, Select All, Remove, Brainstorm and Tidy Up menu items |
 | `Sources/OpenBoard/ContentView.swift`, `ManageProjectsView.swift` | Modify | Delete warning names the whiteboard. `ContentView` also hides the sidebar in brainstorm mode. |
 | `Sources/OpenBoard/DataTransfer.swift` | Modify | Import message counts board items |
+| `core/src/whiteboard.rs` (OB-WB-12-FE) | Modify | Arrow shape and collapsed checks, step 2, `board_map_parents`, `board_branch_color`, `board_map_layout`, `board_map_looks`, `board_branch_tone`, tests. `board_free_spot` goes. |
+| `core/src/agent.rs`, `AGENTS.md` (OB-WB-12-FE) | Modify | `curve` in the add tool's shape list, `collapsed` in the add and edit tools, and the guide |
+| `core/src/transfer.rs` (OB-WB-12-FE) | Modify | Round trip test for `collapsed` |
+| `Sources/OpenBoard/AppModel+Whiteboard.swift` (OB-WB-12-FE) | Modify | Fit set, word sizing, layout runs, Return, Tab and collapse flow |
+| `Sources/OpenBoard/AppKit/BoardCanvasView.swift` (OB-WB-12-FE) | Modify | Curve path and hit test, toggle and its VoiceOver label, glides, live resize while typing, hard zoom clamp, plain card highlight box |
+| `Sources/OpenBoard/AppKit/BoardPainter.swift` (OB-WB-12-FE) | Modify | Centred words, the three card looks and the underline, curve shades from `board_branch_tone` |
+| `Sources/OpenBoard/AppCommands.swift` (OB-WB-12-FE) | Modify | Collapse Branch or Expand Branch on `⌘/` |
 | `documents/features/whiteboard/project-whiteboard/project-whiteboard-api-contract.md` | Create during build | Written from real command runs only |
 
 ---
@@ -859,6 +998,9 @@ Decisions for Mclord, each with my recommendation:
 - **D4. Floating toolbar or header strip** (question 1). Recommend the floating toolbar.
 - **D5. Tidy Up save timing** (question 4). Recommend save first, then glide.
 - **D6. Snap distance in screen points** (question 3). Recommend screen points.
+- **SRS Q9 to Q11** were decided by Mclord on 08/12/2026. This plan follows them.
+- **SRS Q12, items outside the map.** Recommend the layout ignores them, so map cards may sit over them.
+- **SRS Q13, dragging a map card.** Recommend the card settles back into its column, in the order where it was dropped.
 
 ## Assumptions Log
 
@@ -868,6 +1010,8 @@ Decisions for Mclord, each with my recommendation:
 | Remove needs no version | The SRS inputs list ids only | Mclord |
 | `wb_*` codes are names for tests and docs, not runtime fields | Existing errors carry no codes | Mclord |
 | A brainstorm note copies the current note's size | R-WB-09 gives gaps, not sizes | Mclord, Pixel |
+| A lone card made in brainstorm mode fits its words only until the app quits | Q10 names no saved field for it | Mclord |
+| Children keep their order by current top edge | Mclord gave gaps and centring, not order | Mclord |
 | Words hide below 25% zoom | 14 pt words are 3.5 pt there | Pixel |
 | Pictures repaint 150 ms after the last zoom step | Fast enough to look instant, slow enough to skip mid-steps | Forge after the spike |
 | A Metal renderer is not needed | Layers move on the graphics chip already. The spike confirms or refutes this. | Forge after the spike |
@@ -880,3 +1024,8 @@ Decisions for Mclord, each with my recommendation:
 |---|---|
 | 2026-12-07 | First Architecture Plan for SPEC4 OB-WB-001. |
 | 2026-12-07 | Revised for SRS tickets 9 to 11 and rule R-WB-09. Drawing moves from one SwiftUI `Canvas` to a Core Animation layer tree in an `NSScrollView`. Added layout functions, frame measuring, brainstorm and Tidy Up flows, and Design Brief side notes. |
+| 2026-12-08 | Added "Mind-Map Brainstorm (OB-WB-12-FE)". The arrow shape check, branch colour pick and map spot move into the Rust core. Swift keeps word sizing, parent lookup, curve drawing and the hard zoom clamp. Updated the Requirement Map, Testing Plan, Numeric Oracles, Failure Modes and file list. |
+| 2026-12-08 | Mclord's answers. The parent lookup and a full map layout now live in the Rust core, with tests. `board_free_spot` goes. Upgrade step 2 adds the saved `collapsed` column under the `fork_schema` counter. Swift measures words, draws curves, shades and toggles, and glides cards. Added `⌘/` for collapse. Removed the old "nothing moves" failure mode. |
+| 2026-12-08 | Mclord chose the MindMeister card look, option B (SRS R-WB-16). Added `board_map_looks` and `board_branch_tone` to the Rust core, with a contrast test. Curve shades now come from the core. Swift draws the three looks and the plain card highlight box. Curves end on a plain card's underline. Data does not change. Updated the rule table, Testing Plan, Numeric Oracles, Requirement Map and file list. |
+| 2026-12-08 | Build notes. An open toggle is a hollow circle, not a minus. The agent ring colours apply to every item. |
+| 2026-12-08 | Repair round 1. Added `board_tones` for themed boards (Shield F1), toggle focus with Space (F2), and the shrink into the toggle (F3). |

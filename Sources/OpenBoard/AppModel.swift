@@ -8,7 +8,7 @@ enum Destination: Hashable {
 }
 
 enum ProjectTab: String, CaseIterable, Identifiable {
-    case overview, workItems, modules, labels
+    case overview, workItems, modules, labels, whiteboard
 
     var id: Self { self }
 
@@ -18,6 +18,7 @@ enum ProjectTab: String, CaseIterable, Identifiable {
         case .workItems: "Board"
         case .modules: "Modules"
         case .labels: "Labels"
+        case .whiteboard: "Whiteboard"
         }
     }
 }
@@ -81,6 +82,8 @@ final class AppModel {
     private(set) var pinsByProject: [String: [Pin]] = [:]
 
     var destination: Destination? = .home {
+        // Brainstorm mode ends before the project changes, so its last words save to the right board.
+        willSet { if newValue != destination { endBrainstorm() } }
         didSet {
             guard destination != oldValue else { return }
             selectedTaskID = nil
@@ -91,13 +94,16 @@ final class AppModel {
                 lastSpaceID = id
             }
             reloadTasks()
+            reloadBoard()
         }
     }
     var projectTab: ProjectTab = .workItems {
+        willSet { if newValue != projectTab { endBrainstorm() } }
         didSet {
             guard projectTab != oldValue else { return }
             selectedTaskID = nil
             addingTaskInLaneID = nil
+            reloadBoard()
         }
     }
     var selectedTaskID: String? {
@@ -182,6 +188,34 @@ final class AppModel {
     }
     var errorMessage: String?
 
+    // MARK: Whiteboard state
+    // The board of the open project, read only while its Whiteboard tab shows. Written only here
+    // (`reloadBoard` and the `…BoardLocally` helpers); the actions live in `AppModel+Whiteboard.swift`.
+
+    private(set) var boardItems: [BoardItem] = []
+    /// The project `boardItems` belongs to.
+    private(set) var boardProjectID: String?
+    private(set) var boardLoadFailed = false
+    /// Goes up on every change to `boardItems`, so the canvas applies each change once.
+    private(set) var boardRevision = 0
+    /// Items another writer added or changed in the last reload. The canvas rings them for two seconds.
+    private(set) var boardChangedElsewhere: Set<String> = []
+    var boardSelection: Set<String> = []
+    /// True while a drag, resize, pen line or pinch is under way. The once-a-second check waits for it.
+    var boardBusy = false
+    /// The one message over the board. A newer one replaces it.
+    var boardMessage: BoardMessage?
+    /// The question asked before removing a section that holds items, or many items at once.
+    var boardRemoval: BoardRemoval? {
+        didSet { if boardRemoval != nil { opened(.boardRemoval) } }
+    }
+    @ObservationIgnored let boardEditor = BoardEditor()
+    /// Brainstorm mode: the sidebar and project header hide, and the keyboard adds notes. Kept only in
+    /// memory, so the app always opens without it (OB-WB-9-FE AC 10).
+    var isBrainstorming = false
+    /// How many add calls reached the store. Test runs read it to see that a note and its arrow went in one.
+    @ObservationIgnored var boardAddCount = 0
+
     init(store: ProjectStore, storePath: String, defaults: UserDefaults) {
         self.store = store
         self.storePath = storePath
@@ -201,7 +235,7 @@ final class AppModel {
 
     /// The `openboard` command and agents write to the same store. Once a second, if another connection
     /// committed since the last look, reload, unless a card is being dragged or a title edited; those
-    /// pick the change up on the next tick.
+    /// pick the change up on the next tick. So does a whiteboard drag, resize, pen line or pinch.
     private func watchOutsideChanges() {
         seenDataVersion = (try? store.dataVersion()) ?? 0
         Task { [weak self] in
@@ -209,9 +243,10 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self else { return }
                 guard let version = try? self.store.dataVersion(), version != self.seenDataVersion else { continue }
-                guard self.dragging == nil, self.renamingTaskID == nil, self.projectDraft == nil else { continue }
+                guard self.dragging == nil, self.renamingTaskID == nil, self.projectDraft == nil, !self.boardBusy
+                else { continue }
                 self.seenDataVersion = version
-                self.reload()
+                self.reload(fromOutside: true)
             }
         }
     }
@@ -347,13 +382,52 @@ final class AppModel {
         tasks.filter { $0.moduleId == module.id }
     }
 
-    func reload() {
+    /// `fromOutside`: another writer changed the store, so the board marks what it changed.
+    func reload(fromOutside: Bool = false) {
         projects = attempt { try store.projects(includeArchived: false) } ?? []
         reloadPins()
         if case .project(let id) = destination, !projects.contains(where: { $0.id == id }) {
             destination = .home
         }
         reloadTasks()
+        reloadBoard(fromOutside: fromOutside)
+    }
+
+    /// Reads the open project's board, only while its Whiteboard tab shows. The view, zoom, and the
+    /// chosen items that still exist stay as they are.
+    func reloadBoard(fromOutside: Bool = false) {
+        guard case .project(let id) = destination, projectTab == .whiteboard else {
+            if boardProjectID != nil || !boardItems.isEmpty {
+                boardItems = []
+                boardProjectID = nil
+                boardSelection = []
+                boardChangedElsewhere = []
+                boardLoadFailed = false
+                boardRevision += 1
+            }
+            return
+        }
+        let sameBoard = boardProjectID == id
+        do {
+            let items = try store.boardItems(projectId: id)
+            if fromOutside && sameBoard {
+                let seen = Dictionary(boardItems.map { ($0.id, $0.version) }, uniquingKeysWith: { first, _ in first })
+                boardChangedElsewhere = Set(items.filter { seen[$0.id] != $0.version }.map(\.id))
+            } else {
+                boardChangedElsewhere = []
+            }
+            boardItems = items
+            boardLoadFailed = false
+        } catch {
+            boardItems = []
+            boardChangedElsewhere = []
+            boardLoadFailed = true
+        }
+        boardProjectID = id
+        let ids = Set(boardItems.map(\.id))
+        let kept = sameBoard ? boardSelection.intersection(ids) : []
+        if kept != boardSelection { boardSelection = kept }
+        boardRevision += 1
     }
 
     func reloadTasks() {
@@ -440,6 +514,40 @@ final class AppModel {
         self.projects = projects
     }
 
+    /// Takes saved board items back from the store: new ones join, changed ones are replaced.
+    func replaceBoardLocally(_ saved: [BoardItem]) {
+        guard !saved.isEmpty else { return }
+        var items = boardItems
+        var index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for item in saved where item.projectId == boardProjectID {
+            if let at = index[item.id] {
+                items[at] = item
+            } else {
+                index[item.id] = items.count
+                items.append(item)
+            }
+        }
+        boardItems = items.sorted(by: BoardItem.stacksBelow)
+        boardChangedElsewhere = []
+        boardRevision += 1
+    }
+
+    /// Takes the whole board back from the store, after a restack.
+    func replaceBoardLocally(all items: [BoardItem]) {
+        boardItems = items
+        boardChangedElsewhere = []
+        boardRevision += 1
+    }
+
+    /// Drops removed items, and the arrows that went with them.
+    func removeBoardLocally(_ ids: [String]) {
+        let gone = Set(ids)
+        boardItems.removeAll { gone.contains($0.id) }
+        boardSelection.subtract(gone)
+        boardChangedElsewhere = []
+        boardRevision += 1
+    }
+
     /// Takes a saved task back from the store.
     func replaceLocally(_ task: TaskItem, at index: Int) {
         tasks[index] = task
@@ -451,6 +559,7 @@ final class AppModel {
     enum Presentation {
         case search, newTask, themeEditor, iconEditor, manageProjects, archive, projectSettings
         case projectDeletion, laneRename, laneDeletion, taskDeletion, moduleEditor, newModule, projectList
+        case boardRemoval
     }
 
     @ObservationIgnored private var isClosingPresentations = false
@@ -475,6 +584,7 @@ final class AppModel {
         if kept != .moduleEditor { moduleBeingEdited = nil }
         if kept != .newModule { isCreatingModule = false }
         if kept != .projectList { isShowingProjectList = false }
+        if kept != .boardRemoval { boardRemoval = nil }
     }
 
     /// Runs a store call. A failure is shown to the user (`errorMessage`) and returns nil, so callers

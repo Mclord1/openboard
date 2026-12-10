@@ -64,6 +64,7 @@ The app also checks the file once a second. If an agent changed it, the window u
 | `src/cli.rs` | Runs the `openboard` command. |
 | `src/previous.rs` | Reads older data so nothing is lost. |
 | `src/error.rs` | The error types. |
+| `src/whiteboard.rs` | Our project whiteboard: its table, rules, version check and layout helpers. It keeps its own upgrade counter in `fork_schema`, so it never adds a step to `MIGRATIONS`. |
 | `src/bin/openboard.rs` | The command, for `cargo run` and tests. |
 | `src/bin/uniffi-bindgen.rs` | The tool that writes the Swift wiring. |
 
@@ -78,6 +79,7 @@ MCP means Model Context Protocol. It is a standard way for AI tools to call an a
 | Window | `ContentView.swift`, `AppKit/MainWindow.swift` |
 | Sidebar and projects | `SidebarView.swift`, `SpacePager.swift` (swipe between projects), `SpaceBar.swift`, `SpaceTheme.swift`, `ThemeEditor.swift`, `NewProjectPage.swift`, `ProjectMenu.swift`, `ProjectList.swift`, `ManageProjectsView.swift`, `Pins.swift` |
 | Board and tasks | `BoardView.swift`, `BoardDrag.swift`, `ProjectView.swift`, `PlanningViews.swift`, `TaskDetailView.swift`, `NewTaskSheet.swift`, `TaskParts.swift`, `ArchivedTasksView.swift` |
+| Whiteboard | `WhiteboardView.swift` holds the dock, selection bar and messages. `AppModel+Whiteboard.swift` holds the board actions, brainstorm mode and Tidy Up. `AppKit/BoardCanvasView.swift` draws and moves the items. `AppKit/BoardPainter.swift` paints their words off the main thread. |
 | Home | `HomeView.swift` shows overdue, due this week and in progress tasks. |
 | Search | `SearchPalette.swift`, `PaletteCommands.swift` |
 | Notes | `Markdown.swift` is the notes editor. |
@@ -86,7 +88,7 @@ MCP means Model Context Protocol. It is a standard way for AI tools to call an a
 | Look | `Theme.swift`, `IconPicker.swift`, `AppIconArt.swift`, `DockIcon.swift` |
 | Data | `DataTransfer.swift` (export, import), `Backups.swift` (daily backup) |
 | Helpers | `ViewState.swift`, `Presentation.swift`, `AppKit/` (popover, text field, menu fallback) |
-| Test tools | `Testing/`. Built only with `TEST_TOOLS`, never in a shipped app. |
+| Test tools | `Testing/`. Built only with `TEST_TOOLS`, never in a shipped app. `Testing/FrameMeter.swift` counts frames on an 800-item board. |
 
 ## Where the data is
 
@@ -123,10 +125,19 @@ To bring in Igor's new work: `git fetch upstream`, then merge `upstream/main` in
 
 ## Planned modules
 
-None yet. Each new feature gets a row here and a folder in `documents/features/`.
+Each new feature gets a row here and a folder in `documents/features/`.
+
+| Module | Folder | State |
+|---|---|---|
+| Project whiteboard | `documents/features/whiteboard/project-whiteboard/` | The engine and the Mac screens are built: the canvas, the dock, brainstorm mode and Tidy Up. Linux has no whiteboard yet. |
+| App window: title bar double-click | `documents/features/app-window/title-bar-zoom/` | Spec approved and built on `feature/title-bar-zoom`, waiting for Shield. A double-click on the top strip follows the Mac title bar setting. The code is in `AppKit/MainWindow.swift`. |
 
 ## Changelog
 
 | Date | Change |
 |---|---|
 | 2026-12-07 | Created. Forked to `Mclord1/openboard`, added `develop`, `documents/` and this map. |
+| 2026-12-07 | Added the whiteboard engine file and the whiteboard module row. |
+| 2026-12-07 | Added the whiteboard's Mac files, with brainstorm mode and Tidy Up, and updated the module row. |
+| 2026-12-08 | Added the app window module row for the title bar double-click spec. |
+| 2026-12-08 | Built the title bar double-click and updated its module row. |

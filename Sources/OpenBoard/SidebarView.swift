@@ -37,6 +37,9 @@ struct SidebarView: View {
                 SidebarToggle(model: model)
                 Spacer()
             }
+            // Keeps the sidebar button its own item. Without this the whole row reads as that button,
+            // to VoiceOver and to the title bar double-click's test for an empty spot (OB-WIN-1-FE).
+            .accessibilityElement(children: .contain)
             .frame(height: Sidebar.titleBarRowHeight)
             .contentShape(Rectangle())
             .gesture(WindowDragGesture())
@@ -339,6 +342,7 @@ extension ProjectTab {
         case .workItems: "square.stack.3d.up"
         case .labels: "tag"
         case .modules: "shippingbox"
+        case .whiteboard: "scribble.variable"
         }
     }
 }

@@ -26,10 +26,14 @@ extension View {
         #if TEST_TOOLS
         task { await SnapshotRunner.runIfRequested(model: model) }
             .task { await StressRunner.runIfRequested(model: model) }
+            .task { await FrameMeter.runIfRequested(model: model) }
+            .task { await ZoomProbe.runIfRequested(model: model) }
+            .task { await MindMapProbe.runIfRequested(model: model) }
+            .task { await TitleBarProbe.runIfRequested(model: model) }
         #else
         task {
             let environment = ProcessInfo.processInfo.environment
-            for variable in ["APP_SNAPSHOT", "APP_STRESS"] where environment[variable] != nil {
+            for variable in ["APP_SNAPSHOT", "APP_STRESS", "APP_FRAMES", "APP_MINDMAP"] where environment[variable] != nil {
                 TestTools.unavailable(variable)
             }
         }
