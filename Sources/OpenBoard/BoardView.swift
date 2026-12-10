@@ -70,6 +70,7 @@ private struct LaneColumn: View {
     @AppStorage(SettingKey.newTaskPosition) private var newTaskPosition: NewTaskPosition = .bottom
     @AppStorage(SettingKey.density) private var density: CardDensity = .comfortable
     @ViewState private var viewportHeight: CGFloat = 0
+    @ViewState private var taskScrollPosition = ScrollPosition()
     @Namespace private var placeholderSpace
     @Environment(\.laneWidth) private var laneWidth
 
@@ -112,6 +113,12 @@ private struct LaneColumn: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 4)
                     .frame(minHeight: viewportHeight, alignment: .top)
+            }
+            .scrollPosition($taskScrollPosition)
+            .onChange(of: isAdding) { _, adding in
+                if adding {
+                    taskScrollPosition.scrollTo(edge: newTaskPosition == .top ? .top : .bottom)
+                }
             }
             .scrollIndicators(.never)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }

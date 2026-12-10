@@ -196,20 +196,20 @@ struct NewTaskField: View {
     let lane: Lane
     var cardStyle = true
     @ViewState private var title = ""
-    @FocusState private var isFocused: Bool
-
     var body: some View {
-        TextField("Task title", text: $title)
-            .textFieldStyle(.plain)
-            .font(.system(size: 13, weight: .medium))
-            .focused($isFocused)
-            .onSubmit {
+        PlainTextField(
+            placeholder: "Task title",
+            text: $title,
+            font: .systemFont(ofSize: 13, weight: .medium),
+            focusesOnAppear: true,
+            onSubmit: {
                 if model.addTask(titled: title, in: lane) { title = "" }
-                isFocused = true
+            },
+            onCancel: { close() },
+            onEndEditing: {
+                if title.isEmpty { close() }
             }
-            .onExitCommand { close() }
-            .onChange(of: isFocused) { if !isFocused && title.isEmpty { close() } }
-            .onAppear { isFocused = true }
+        )
             .padding(cardStyle ? 12 : 0)
             .background {
                 if cardStyle {
