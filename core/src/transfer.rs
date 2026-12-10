@@ -9,14 +9,16 @@ use crate::model::{
     Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel,
     normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
 };
+use crate::whiteboard::{self, BoardItem};
 
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
-/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks.
+/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
+/// version 9 whiteboards.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ImportMode {
@@ -30,6 +32,10 @@ pub enum ImportMode {
 pub struct ImportSummary {
     pub projects: u32,
     pub tasks: u32,
+    /// Whiteboard items saved.
+    pub board_items: u32,
+    /// Whiteboard items left out: an arrow with a missing end, or an item whose project is missing.
+    pub dropped_board_items: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +57,9 @@ struct ExportFile {
     pins: Vec<Pin>,
     #[serde(default)]
     history: Vec<TaskChange>,
+    /// Version 9 and later. Older files read as empty boards.
+    #[serde(default)]
+    board_items: Vec<BoardItem>,
 }
 
 pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
@@ -81,6 +90,7 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
                 db::all_tasks(connection)?.into_iter().filter(|t| keep(&t.project_id)).map(|t| t.id).collect();
             db::task_changes(connection, None)?.into_iter().filter(|c| tasks.contains(&c.task_id)).collect()
         },
+        board_items: whiteboard::export_items(connection, only)?,
     };
     serde_json::to_string_pretty(&file).map_err(|error| CoreError::Storage { message: error.to_string() })
 }
@@ -93,7 +103,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     let transaction = connection.transaction()?;
     if mode == ImportMode::Replace {
         transaction.execute_batch(
-            "DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
+            "DELETE FROM board_item; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
              DELETE FROM lane; DELETE FROM project;",
         )?;
     }
@@ -195,9 +205,15 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
             db::upsert_pin(&transaction, pin)?;
         }
     }
+    let (board_items, dropped_board_items) = whiteboard::import_items(&transaction, &file.board_items)?;
     transaction.commit()?;
 
-    Ok(ImportSummary { projects: file.projects.len() as u32, tasks: file.tasks.len() as u32 })
+    Ok(ImportSummary {
+        projects: file.projects.len() as u32,
+        tasks: file.tasks.len() as u32,
+        board_items,
+        dropped_board_items,
+    })
 }
 
 fn place_task(connection: &Connection, task: &TaskItem, number: i64) -> Result<(), CoreError> {
@@ -295,7 +311,7 @@ fn validate(file: &ExportFile) -> Result<(), CoreError> {
             return Err(CoreError::import(format!("Task id {} appears twice.", task.id)));
         }
     }
-    Ok(())
+    whiteboard::check_file(&file.board_items)
 }
 
 fn as_import_error(error: CoreError) -> CoreError {
@@ -306,6 +322,7 @@ fn as_import_error(error: CoreError) -> CoreError {
 mod tests {
     use crate::model::{Priority, TaskStatus};
     use crate::store::{IN_MEMORY, ProjectStore};
+    use crate::whiteboard::{BoardItemKind, BoardPoint, NewBoardItem};
 
     use super::*;
 
@@ -361,7 +378,7 @@ mod tests {
 
         let summary = target.import_json(source.export_json().unwrap(), ImportMode::Replace).unwrap();
 
-        assert_eq!(summary, ImportSummary { projects: 2, tasks: 2 });
+        assert_eq!(summary, ImportSummary { projects: 2, tasks: 2, board_items: 0, dropped_board_items: 0 });
         assert_eq!(snapshot(&target), snapshot(&source));
     }
 
@@ -388,7 +405,7 @@ mod tests {
         let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
         let json = include_str!("../../samples/sample-data.json");
         let summary = store.import_json(json.into(), ImportMode::Replace).unwrap();
-        assert_eq!(summary, ImportSummary { projects: 5, tasks: 56 });
+        assert_eq!(summary, ImportSummary { projects: 5, tasks: 56, board_items: 8, dropped_board_items: 0 });
         let keys: Vec<_> = store.projects(false).unwrap().into_iter().map(|p| p.key).collect();
         assert_eq!(keys, ["OB", "WEB", "HOME", "JP"]);
         let app = store.projects(false).unwrap().remove(0);
@@ -402,6 +419,11 @@ mod tests {
         assert!(tasks.iter().filter(|t| t.cycle_id.is_some()).count() >= 5);
         let next = store.create_task(store.lanes(app.id).unwrap()[1].id.clone(), "New".into(), true).unwrap();
         assert_eq!(next.number, 23);
+        let website = store.projects(false).unwrap().remove(1);
+        let board = store.board_items(website.id).unwrap();
+        assert_eq!(board.len(), 8);
+        assert_eq!(board[0].text, "Launch week");
+        assert_eq!(board.iter().filter(|item| item.kind == BoardItemKind::Arrow).count(), 2);
     }
 
     #[test]
@@ -496,5 +518,326 @@ mod tests {
         assert_eq!(target.lanes(chosen.id.clone()).unwrap().len(), source.lanes(chosen.id.clone()).unwrap().len());
         assert_eq!(summary.projects, 1);
         assert!(source.export_project_json("missing".into()).is_err());
+    }
+    // MARK: Whiteboards (OB-WB-4-BE)
+
+    fn note(text: &str) -> NewBoardItem {
+        NewBoardItem {
+            ref_name: Some(text.into()),
+            kind: BoardItemKind::Note,
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 120,
+            text: text.into(),
+            color: "yellow".into(),
+            shape: String::new(),
+            points: Vec::new(),
+            from: None,
+            to: None,
+            collapsed: false,
+        }
+    }
+
+    fn arrow(from: &str, to: &str) -> NewBoardItem {
+        NewBoardItem {
+            ref_name: None,
+            kind: BoardItemKind::Arrow,
+            width: 0,
+            height: 0,
+            color: "ink".into(),
+            from: Some(from.into()),
+            to: Some(to.into()),
+            ..note("")
+        }
+    }
+
+    /// Website Launch with a small board, and Home with one note.
+    fn store_with_boards() -> (std::sync::Arc<ProjectStore>, String, String) {
+        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let web = store.create_project("Website Launch".into()).unwrap().id;
+        let home = store.create_project("Home".into()).unwrap().id;
+        let added = store
+            .add_board_items(
+                web.clone(),
+                vec![
+                    note("Book venue"),
+                    note("Send invites"),
+                    arrow("Book venue", "Send invites"),
+                    NewBoardItem {
+                        ref_name: None,
+                        kind: BoardItemKind::Pen,
+                        width: 100,
+                        height: 40,
+                        color: "red".into(),
+                        points: vec![BoardPoint { x: 0, y: 0 }, BoardPoint { x: 100, y: 40 }],
+                        ..note("")
+                    },
+                ],
+            )
+            .unwrap();
+        // One saved change, so versions above 1 are carried too.
+        store
+            .update_board_items(vec![crate::whiteboard::BoardItemChange {
+                id: added[0].id.clone(),
+                version: 1,
+                text: Some("Book venue by Friday".into()),
+                ..Default::default()
+            }])
+            .unwrap();
+        store.add_board_items(home.clone(), vec![note("Paint the hall")]).unwrap();
+        (store, web, home)
+    }
+
+    fn all_boards(store: &ProjectStore) -> Vec<BoardItem> {
+        store.projects(true).unwrap().into_iter().flat_map(|p| store.board_items(p.id).unwrap()).collect()
+    }
+
+    #[test]
+    fn curve_arrows_round_trip() {
+        let source = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let web = source.create_project("Website Launch".into()).unwrap().id;
+        source
+            .add_board_items(
+                web.clone(),
+                vec![
+                    note("Keyhub"),
+                    note("Backend"),
+                    NewBoardItem { shape: "curve".into(), ..arrow("Keyhub", "Backend") },
+                ],
+            )
+            .unwrap();
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        target.import_json(source.export_json().unwrap(), ImportMode::Replace).unwrap();
+        assert_eq!(all_boards(&target), all_boards(&source));
+        let curve = all_boards(&target).into_iter().find(|item| item.kind == BoardItemKind::Arrow).unwrap();
+        assert_eq!(curve.shape, "curve");
+        // A file with any other arrow shape is refused whole.
+        let mut file: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        for item in file["board_items"].as_array_mut().unwrap() {
+            if item["kind"] == "arrow" {
+                item["shape"] = "zigzag".into();
+            }
+        }
+        let fresh = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        assert!(fresh.import_json(file.to_string(), ImportMode::Replace).is_err());
+        assert!(all_boards(&fresh).is_empty());
+    }
+
+    #[test]
+    fn collapsed_cards_round_trip() {
+        let source = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let web = source.create_project("Website Launch".into()).unwrap().id;
+        source
+            .add_board_items(web.clone(), vec![NewBoardItem { collapsed: true, ..note("Frontend") }, note("Backend")])
+            .unwrap();
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        target.import_json(source.export_json().unwrap(), ImportMode::Replace).unwrap();
+        let mut folded: Vec<(String, bool)> =
+            all_boards(&target).into_iter().map(|item| (item.text, item.collapsed)).collect();
+        folded.sort();
+        assert_eq!(folded, vec![("Backend".to_string(), false), ("Frontend".to_string(), true)]);
+        // A file from before the flag reads every card as open.
+        let mut file: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        for item in file["board_items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("collapsed");
+        }
+        let old = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        old.import_json(file.to_string(), ImportMode::Replace).unwrap();
+        assert!(all_boards(&old).iter().all(|item| !item.collapsed));
+        // Collapsed on a section is refused.
+        let mut file: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        for item in file["board_items"].as_array_mut().unwrap() {
+            item["kind"] = "section".into();
+        }
+        assert!(
+            ProjectStore::open(IN_MEMORY.into()).unwrap().import_json(file.to_string(), ImportMode::Replace).is_err()
+        );
+    }
+
+    #[test]
+    fn boards_round_trip_with_ids_and_versions() {
+        let (source, web, _) = store_with_boards();
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        target.create_project("Will be replaced".into()).unwrap();
+        let summary = target.import_json(source.export_json().unwrap(), ImportMode::Replace).unwrap();
+        assert_eq!((summary.board_items, summary.dropped_board_items), (5, 0));
+        assert_eq!(all_boards(&target), all_boards(&source));
+        assert_eq!(target.board_items(web.clone()).unwrap()[0].version, 2);
+        // A Replace import clears boards the file doesn't have.
+        let empty = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        empty.create_project("Fresh".into()).unwrap();
+        source.import_json(empty.export_json().unwrap(), ImportMode::Replace).unwrap();
+        let left: i64 = source.connection().query_row("SELECT COUNT(*) FROM board_item", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn one_project_exports_only_its_board() {
+        let (source, web, home) = store_with_boards();
+        let json = source.export_project_json(home.clone()).unwrap();
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let summary = target.import_json(json, ImportMode::Merge).unwrap();
+        assert_eq!(summary.board_items, 1);
+        assert_eq!(target.board_items(home.clone()).unwrap(), source.board_items(home).unwrap());
+        assert!(matches!(target.board_items(web), Err(CoreError::NotFound { .. })));
+    }
+
+    #[test]
+    fn merge_overwrites_items_and_keeps_their_arrows() {
+        let (source, web, _) = store_with_boards();
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        target.import_json(source.export_json().unwrap(), ImportMode::Merge).unwrap();
+        // The source changes a note the arrow points at, then merges again.
+        let venue = source.board_items(web.clone()).unwrap().remove(0);
+        source
+            .update_board_items(vec![crate::whiteboard::BoardItemChange {
+                id: venue.id.clone(),
+                version: venue.version,
+                x: Some(500),
+                ..Default::default()
+            }])
+            .unwrap();
+        // A local note only the target has stays.
+        target.add_board_items(web.clone(), vec![note("Local idea")]).unwrap();
+        let summary = target.import_json(source.export_json().unwrap(), ImportMode::Merge).unwrap();
+        assert_eq!(summary.dropped_board_items, 0);
+        let board = target.board_items(web).unwrap();
+        assert_eq!(board.len(), 5);
+        let moved = board.iter().find(|item| item.id == venue.id).unwrap();
+        assert_eq!((moved.x, moved.version), (500, 3));
+        // INSERT OR REPLACE would have deleted the note first, and its arrow with it.
+        assert_eq!(board.iter().filter(|item| item.kind == BoardItemKind::Arrow).count(), 1);
+        assert!(board.iter().any(|item| item.text == "Local idea"));
+    }
+
+    #[test]
+    fn version_eight_files_import_with_empty_boards() {
+        let (source, _, _) = store_with_boards();
+        let mut file: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        file["version"] = 8.into();
+        file.as_object_mut().unwrap().remove("board_items");
+        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let summary = store.import_json(file.to_string(), ImportMode::Replace).unwrap();
+        assert_eq!((summary.projects, summary.board_items), (2, 0));
+        assert!(all_boards(&store).is_empty());
+
+        // The sample file as it was before boards (version 7) still imports.
+        let mut sample: serde_json::Value =
+            serde_json::from_str(include_str!("../../samples/sample-data.json")).unwrap();
+        sample["version"] = 7.into();
+        sample.as_object_mut().unwrap().remove("board_items");
+        let summary = store.import_json(sample.to_string(), ImportMode::Replace).unwrap();
+        assert_eq!(summary, ImportSummary { projects: 5, tasks: 56, board_items: 0, dropped_board_items: 0 });
+        assert!(all_boards(&store).is_empty());
+    }
+
+    #[test]
+    fn dangling_arrows_are_dropped_and_counted() {
+        let (source, web, home) = store_with_boards();
+        let mut file: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        let items = file["board_items"].as_array_mut().unwrap();
+        let home_note = items.iter().find(|item| item["project_id"] == home.as_str()).unwrap()["id"].clone();
+        let mut gone = items.iter().find(|item| item["kind"] == "arrow").unwrap().clone();
+        gone["id"] = "arrow-to-nowhere".into();
+        gone["to_id"] = "missing".into();
+        let mut across = gone.clone();
+        across["id"] = "arrow-across".into();
+        across["to_id"] = home_note;
+        let mut orphan = items[0].clone();
+        orphan["id"] = "note-without-project".into();
+        orphan["project_id"] = "no-such-project".into();
+        orphan["kind"] = "note".into();
+        orphan["color"] = "yellow".into();
+        orphan["points"] = serde_json::json!([]);
+        orphan["from_id"] = serde_json::Value::Null;
+        orphan["to_id"] = serde_json::Value::Null;
+        orphan["text"] = "Lost".into();
+        orphan["width"] = 160.into();
+        orphan["height"] = 120.into();
+        orphan["x"] = 0.into();
+        orphan["y"] = 0.into();
+        items.extend([gone, across, orphan]);
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let summary = target.import_json(file.to_string(), ImportMode::Replace).unwrap();
+        assert_eq!((summary.board_items, summary.dropped_board_items), (5, 3));
+        let board = target.board_items(web).unwrap();
+        assert!(board.iter().all(|item| !item.id.starts_with("arrow-")));
+    }
+
+    #[test]
+    fn a_board_over_800_items_is_refused() {
+        let (source, web, _) = store_with_boards();
+        let before = all_boards(&source);
+        let mut file: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        let template = file["board_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["project_id"] == web.as_str())
+            .unwrap()
+            .clone();
+        let items = file["board_items"].as_array_mut().unwrap();
+        for n in 0..797 {
+            let mut copy = template.clone();
+            copy["id"] = format!("copy-{n}").into();
+            items.push(copy);
+        }
+        // 4 on the WEB board plus 797 copies is 801.
+        let result = source.import_json(file.to_string(), ImportMode::Replace);
+        match &result {
+            Err(CoreError::Import { message }) => {
+                assert!(message.contains("breaks a board rule: A board holds at most 800 items."), "{message}")
+            }
+            other => panic!("expected an import error, got {other:?}"),
+        }
+        assert_eq!(all_boards(&source), before);
+
+        // A Merge that would push a board past 800 is refused whole too.
+        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        target.import_json(source.export_json().unwrap(), ImportMode::Merge).unwrap();
+        let fill: Vec<NewBoardItem> =
+            (0..796).map(|n| NewBoardItem { ref_name: None, ..note(&format!("Idea {n}")) }).collect();
+        target.add_board_items(web.clone(), fill).unwrap();
+        let mut extra: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+        let mut new_note = extra["board_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["project_id"] == web.as_str())
+            .unwrap()
+            .clone();
+        new_note["id"] = "one-too-many".into();
+        extra["board_items"].as_array_mut().unwrap().push(new_note);
+        let kept = all_boards(&target);
+        let result = target.import_json(extra.to_string(), ImportMode::Merge);
+        assert!(matches!(result, Err(CoreError::Import { .. })), "{result:?}");
+        assert_eq!(all_boards(&target), kept);
+    }
+
+    #[test]
+    fn a_bad_board_item_imports_nothing() {
+        let (source, _, _) = store_with_boards();
+        let before = all_boards(&source);
+        let exported = source.export_json().unwrap();
+        let file: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        let first_yellow =
+            file["board_items"].as_array().unwrap().iter().find(|item| item["color"] == "yellow").unwrap();
+        let first_yellow = first_yellow["id"].as_str().unwrap().to_string();
+        let bad = exported.replacen("\"color\": \"yellow\"", "\"color\": \"orange\"", 1);
+        let result = source.import_json(bad, ImportMode::Merge);
+        match &result {
+            Err(CoreError::Import { message }) => assert_eq!(
+                message,
+                &format!(
+                    "Item {} in the file breaks a board rule: 'orange' is not a board colour. Use one of: yellow, peach, pink, green, blue, purple, white.",
+                    first_yellow
+                )
+            ),
+            other => panic!("expected an import error, got {other:?}"),
+        }
+        let newer = exported.replacen("\"version\": 9", "\"version\": 10", 1);
+        assert!(matches!(source.import_json(newer, ImportMode::Merge), Err(CoreError::Import { .. })));
+        assert_eq!(all_boards(&source), before);
     }
 }

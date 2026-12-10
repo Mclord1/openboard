@@ -38,6 +38,7 @@ extension Error {
         return switch error {
         case .Storage(let message), .InvalidInput(let message), .Import(let message): message
         case .NotFound: "That item no longer exists."
+        case .Conflict: "This item was just changed somewhere else. It now shows the newest version."
         }
     }
 }

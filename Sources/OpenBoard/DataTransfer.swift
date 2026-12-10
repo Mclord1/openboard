@@ -47,7 +47,15 @@ enum DataTransfer {
 
         let done = NSAlert()
         done.messageText = "Import Complete"
-        done.informativeText = "Imported \(counted(summary.projects, "project")) and \(counted(summary.tasks, "task"))."
+        var text = "Imported \(counted(summary.projects, "project")) and \(counted(summary.tasks, "task"))."
+        if summary.boardItems > 0 {
+            text += " Whiteboards got \(counted(summary.boardItems, "item"))."
+        }
+        if summary.droppedBoardItems > 0 {
+            // An arrow whose end is missing, or an item whose project is missing.
+            text += " Left out \(counted(summary.droppedBoardItems, "whiteboard item")) whose arrow end or project was missing."
+        }
+        done.informativeText = text
         done.runModal()
     }
 

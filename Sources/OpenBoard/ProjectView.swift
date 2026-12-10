@@ -1,21 +1,29 @@
 import OpenBoardCore
 import SwiftUI
 
-/// A project: header with its tabs, then Overview, Board, Modules, or Labels.
+/// A project: header with its tabs, then Overview, Board, Modules, Labels, or Whiteboard.
 struct ProjectView: View {
     @Bindable var model: AppModel
     let project: Project
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
-            ProjectHeader(model: model, project: project)
-            Divider()
+            // Brainstorm mode slides the header up and away (OB-WB-9-FE AC 2).
+            if !model.isBrainstorming {
+                VStack(spacing: 0) {
+                    ProjectHeader(model: model, project: project)
+                    Divider()
+                }
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+            }
             Group {
                 switch model.projectTab {
                 case .overview: OverviewView(model: model, project: project)
                 case .workItems: WorkItemsView(model: model)
                 case .modules: ModulesView(model: model)
                 case .labels: LabelsView(model: model)
+                case .whiteboard: WhiteboardView(model: model, project: project)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -45,11 +53,14 @@ private struct ProjectHeader: View {
         .controlSize(.regular)
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
+        // Its empty space drags the window and takes the title bar double-click, as a title bar does.
+        .titleBarStrip()
     }
 }
 
 /// The open tab's actions, on the right of the header: the board's layout, filters, display, and Add
-/// work item; New Module; Edit Labels; Edit Project. (The project menu is a right-click on its name.)
+/// work item; New Module; Edit Labels; Edit Project; the whiteboard's zoom. (The project menu is a
+/// right-click on its name.)
 private struct TabActions: View {
     @Bindable var model: AppModel
     let project: Project
@@ -84,6 +95,8 @@ private struct TabActions: View {
         case .labels:
             Button("Edit Labels") { model.projectBeingEdited = project }
                 .glassButton(prominent: true)
+        case .whiteboard:
+            BoardZoomControls(model: model)
         }
     }
 }

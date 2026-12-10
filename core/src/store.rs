@@ -34,6 +34,7 @@ impl ProjectStore {
             Connection::open(&path)?
         };
         db::prepare(&connection)?;
+        crate::whiteboard::prepare(&connection)?;
         Ok(Arc::new(Self { connection: Mutex::new(connection) }))
     }
 
@@ -665,7 +666,7 @@ impl ProjectStore {
 }
 
 impl ProjectStore {
-    fn connection(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
