@@ -28,7 +28,7 @@ struct WhiteboardView: View {
                                 backdrop: BoardBackdrop(project: project, tinted: tint == .window))
                 if model.boardProjectID == project.id && model.boardItems.isEmpty {
                     ContentUnavailableView(
-                        "Pick a tool below, then click to add it.", systemImage: "scribble.variable"
+                        "Pick a tool below to start drawing.", systemImage: "scribble.variable"
                     )
                     .allowsHitTesting(false)
                 }
@@ -67,6 +67,7 @@ struct BoardDock: View {
     nonisolated static let space = "board"
     @Bindable var model: AppModel
     @ViewState private var isPickingColor = false
+    @ViewState private var optionsTool: BoardTool?
     @Environment(\.colorScheme) private var scheme
 
     private var editor: BoardEditor { model.boardEditor }
@@ -105,8 +106,10 @@ struct BoardDock: View {
                 ForEach(BoardTool.allCases) { tool in
                     let isChosen = editor.tool == tool
                     Button {
+                        isPickingColor = false
                         editor.canvas?.choose(tool)
                         editor.tool = tool
+                        optionsTool = tool.hasOptions && optionsTool != tool ? tool : nil
                     } label: {
                         Image(systemName: tool.symbol)
                             .font(.system(size: 15, weight: .medium))
@@ -119,14 +122,24 @@ struct BoardDock: View {
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
-                    .help("\(tool.title) (\(String(tool.key).uppercased()))")
+                    .help("\(tool.title) (\(String(tool.key).uppercased())) · \(tool.hint)")
+                    .appKitPopover(isPresented: Binding(
+                        get: { optionsTool == tool },
+                        set: { if !$0 && optionsTool == tool { optionsTool = nil } }
+                    )) {
+                        BoardToolOptions(tool: tool, editor: editor) { optionsTool = nil }
+                    }
                     .accessibilityLabel(tool.title)
                     .accessibilityAddTraits(isChosen ? .isSelected : [])
                 }
                 BoardChrome.divider(scheme)
                 colorButton
                 BoardChrome.divider(scheme)
-                Button { model.toggleBrainstorm() } label: {
+                Button {
+                    optionsTool = nil
+                    isPickingColor = false
+                    model.toggleBrainstorm()
+                } label: {
                     Label("Brainstorm", systemImage: "lightbulb")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(ink)
@@ -137,7 +150,7 @@ struct BoardDock: View {
                 .buttonStyle(.plain)
                 .focusable(false)
                 .disabled(!model.canBrainstorm)
-                .help("Brainstorm (⌘.)")
+                .help("Brainstorm (⌘.) · Build a mind map with Tab and Return")
             }
         }
         .padding(5)
@@ -153,6 +166,7 @@ struct BoardDock: View {
         // In brainstorm mode it shows the note being typed in, whose colour the next note copies (AC 6).
         let shown = model.isBrainstorming ? editor.typingNoteColor ?? editor.color(for: .note) : editor.color(for: editor.dockKind)
         return Button {
+            optionsTool = nil
             isPickingColor.toggle()
         } label: {
             Circle()
@@ -167,8 +181,7 @@ struct BoardDock: View {
         .help(model.isBrainstorming ? "Card colour" : "Colour for new items")
         .accessibilityLabel(model.isBrainstorming ? "Card colour" : "Colour for new items")
         .appKitPopover(isPresented: $isPickingColor, arrowEdge: .top) {
-            BoardSwatchRow(names: BoardPalette.names(for: editor.dockKind), chosen: [shown],
-                      kind: editor.dockKind) { name in
+            BoardToolColors(kind: editor.dockKind, chosen: shown) { name in
                 editor.setColor(name, for: editor.dockKind)
                 // In brainstorm mode the note being typed takes it too, so the next note copies it (AC 6).
                 if model.isBrainstorming { editor.canvas?.recolorBrainstormNote(name) }
@@ -276,6 +289,140 @@ extension View {
     /// A floating board panel with its own fill and edge, glass or solid by the Cards setting.
     func boardPanel(in shape: some InsettableShape) -> some View {
         modifier(BoardPanel(shape: shape))
+    }
+}
+
+private extension BoardTool {
+    var hasOptions: Bool { [.shape, .text, .pen, .arrow].contains(self) }
+
+    var hint: String {
+        switch self {
+        case .select: "Click or drag to select items"
+        case .note: "Click the board to place a note"
+        case .shape: "Choose a shape, then drag to draw"
+        case .text: "Click the board to place text"
+        case .section: "Click the board to place a section"
+        case .pen: "Drag to draw freehand"
+        case .arrow: "Drag from one item to another"
+        }
+    }
+}
+
+private struct BoardToolColors: View {
+    let kind: BoardItemKind
+    let chosen: String
+    let pick: (String) -> Void
+
+    var body: some View {
+        let names = BoardPalette.names(for: kind)
+        VStack(alignment: .leading, spacing: 2) {
+            BoardSwatchRow(names: Array(names.prefix(7)), chosen: [chosen], kind: kind, pick: pick)
+            if names.count > 7 {
+                BoardSwatchRow(names: Array(names.dropFirst(7)), chosen: [chosen], kind: kind, pick: pick)
+            }
+        }
+    }
+}
+
+private struct BoardToolOptions: View {
+    let tool: BoardTool
+    @Bindable var editor: BoardEditor
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tool.title).font(.headline)
+            switch tool {
+            case .shape:
+                Grid(horizontalSpacing: 6, verticalSpacing: 6) {
+                    GridRow {
+                        shape("Rectangle", "rectangle", "box")
+                        shape("Rounded", "app", "rounded")
+                    }
+                    GridRow {
+                        shape("Ellipse", "oval", "circle")
+                        shape("Diamond", "diamond", "diamond")
+                    }
+                }
+            case .text:
+                Picker("Font", selection: $editor.textFace) {
+                    Text("System").tag("system")
+                    Text("Serif").tag("serif")
+                    Text("Monospace").tag("mono")
+                    Text("Rounded").tag("rounded")
+                }
+                Picker("Size", selection: $editor.textSize) {
+                    ForEach([14, 18, 24, 32, 48], id: \.self) { size in
+                        Text("\(size) pt").tag(size)
+                    }
+                }
+                colors(.text)
+                Button("Use Text", action: close)
+            case .pen:
+                HStack(spacing: 6) {
+                    ForEach(["thin", "medium", "thick"], id: \.self) { style in
+                        choice(style.capitalized, selected: editor.penStyle == style) {
+                            editor.penStyle = style
+                        } icon: {
+                            Capsule().fill(.primary).frame(width: 32, height: BoardPainter.penWidth(style))
+                        }
+                    }
+                }
+                colors(.pen)
+                Button("Use Pen", action: close)
+            case .arrow:
+                HStack(spacing: 6) {
+                    arrow("Straight", "arrow.up.right", "")
+                    arrow("Curved", "arrow.turn.up.right", "curved-arrow")
+                }
+            default:
+                EmptyView()
+            }
+            Divider()
+            Text(tool.hint).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(minWidth: 208)
+        .pickerStyle(.menu)
+    }
+
+    private func colors(_ kind: BoardItemKind) -> some View {
+        BoardToolColors(kind: kind, chosen: editor.color(for: kind)) { editor.setColor($0, for: kind) }
+    }
+
+    private func shape(_ title: String, _ icon: String, _ value: String) -> some View {
+        choice(title, selected: editor.shape == value) {
+            editor.shape = value
+            close()
+        } icon: {
+            Image(systemName: icon)
+        }
+    }
+
+    private func arrow(_ title: String, _ icon: String, _ value: String) -> some View {
+        choice(title, selected: editor.arrowStyle == value) {
+            editor.arrowStyle = value
+            close()
+        } icon: {
+            Image(systemName: icon)
+        }
+    }
+
+    private func choice(_ title: String, selected: Bool, action: @escaping () -> Void,
+                        @ViewBuilder icon: () -> some View) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                icon().font(.title3).frame(height: 20)
+                Text(title).font(.caption)
+            }
+            .frame(minWidth: 66, minHeight: 47)
+            .foregroundStyle(selected ? Color.accentColor : Color.primary)
+            .background(selected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

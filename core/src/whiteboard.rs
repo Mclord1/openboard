@@ -41,7 +41,7 @@ const MAP_DOWN: i64 = 12;
 const BRANCH_ORDER: &[&str] = &["yellow", "peach", "pink", "green", "blue", "purple"];
 
 const FILLS: &[&str] = &["yellow", "peach", "pink", "green", "blue", "purple", "white"];
-const INKS: &[&str] = &["ink", "red", "blue", "green", "purple"];
+const INKS: &[&str] = &["ink", "black", "white", "red", "orange", "yellow", "green", "blue", "purple", "pink", "teal"];
 const SHAPES: &[&str] = &["box", "rounded", "circle", "diamond"];
 
 const TEXT_TOO_LONG: &str = "Words can be at most 4,000 characters.";
@@ -52,7 +52,7 @@ pub(crate) const OUT_OF_RANGE: &str = "Positions must be whole numbers from -100
 const BOARD_FULL: &str = "A board holds at most 800 items.";
 const TOO_MANY_PEN_POINTS: &str = "A board holds at most 200,000 pen points.";
 const BAD_ARROW: &str = "An arrow must join two different items on the same board.";
-pub(crate) const BAD_ARROW_SHAPE: &str = "An arrow's shape must be empty or 'curve'.";
+pub(crate) const BAD_ARROW_SHAPE: &str = "An arrow's shape must be empty, 'curve', or 'curved-arrow'.";
 pub(crate) const BAD_COLLAPSE: &str = "Only notes can be collapsed.";
 /// The one arrow shape besides straight: a smooth S-shaped line with no head, joining a mind map's
 /// parent card to its child (R-WB-10).
@@ -351,10 +351,13 @@ pub(crate) fn check(item: &BoardItem) -> Result<(), CoreError> {
                 SHAPES.join(", ")
             )));
         }
-        BoardItemKind::Arrow if !item.shape.is_empty() && item.shape != CURVE => {
+        BoardItemKind::Arrow if !item.shape.is_empty() && !matches!(item.shape.as_str(), CURVE | "curved-arrow") => {
             return Err(CoreError::invalid(BAD_ARROW_SHAPE));
         }
         BoardItemKind::Shape | BoardItemKind::Arrow => {}
+        BoardItemKind::Pen if matches!(item.shape.as_str(), "" | "thin" | "medium" | "thick") => {}
+        BoardItemKind::Text if item.shape.is_empty() || valid_text_style(&item.shape) => {}
+        BoardItemKind::Pen | BoardItemKind::Text => return Err(CoreError::invalid("Invalid drawing style.")),
         _ if !item.shape.is_empty() => return Err(CoreError::invalid("Only shapes take a shape type.")),
         _ => {}
     }
@@ -399,6 +402,13 @@ pub(crate) fn check(item: &BoardItem) -> Result<(), CoreError> {
         return Err(CoreError::invalid("A version starts at 1."));
     }
     Ok(())
+}
+
+// Text and pen store their rendering style in the existing shape field.
+fn valid_text_style(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(font, size)| {
+        matches!(font, "system" | "serif" | "mono" | "rounded") && matches!(size, "14" | "18" | "24" | "32" | "48")
+    })
 }
 
 // MARK: Store functions
@@ -1004,8 +1014,8 @@ pub fn board_branch_color(centre: String, used: Vec<String>) -> String {
     order[used.len() % order.len()].to_string()
 }
 
-/// Each map card's look (R-WB-16). Zero steps up to a card with no parent is `Centre`, one is
-/// `Branch`, and two or more is `Plain`. A card whose way up runs into a loop is `Centre`. Cards
+/// Each map card's look (R-WB-16). Zero steps up to a card with no parent is `Centre`, one or more is
+/// `Branch`. A card whose way up runs into a loop is `Centre`. Cards
 /// that no curve touches are left out. Returns one row per card, sorted by id.
 #[uniffi::export]
 pub fn board_map_looks(links: Vec<MapLink>) -> Vec<MapLook> {
@@ -1036,8 +1046,7 @@ pub fn board_map_looks(links: Vec<MapLink>) -> Vec<MapLook> {
             let look = match steps {
                 _ if in_loop => CardLook::Centre,
                 0 => CardLook::Centre,
-                1 => CardLook::Branch,
-                _ => CardLook::Plain,
+                _ => CardLook::Branch,
             };
             MapLook { id: id.to_string(), look }
         })
@@ -1679,9 +1688,20 @@ mod tests {
             ("ink on a note", NewBoardItem { color: "ink".into(), ..base() }, Some("Use one of: yellow, peach")),
             (
                 "fill on text",
-                NewBoardItem { kind: BoardItemKind::Text, color: "pink".into(), ..base() },
-                Some("Use one of: ink, red"),
+                NewBoardItem { kind: BoardItemKind::Text, color: "peach".into(), ..base() },
+                Some("Use one of: ink, black"),
             ),
+            (
+                "formatted black text",
+                NewBoardItem { kind: BoardItemKind::Text, color: "black".into(), shape: "serif:32".into(), ..base() },
+                None,
+            ),
+            (
+                "invalid font size",
+                NewBoardItem { kind: BoardItemKind::Text, color: "ink".into(), shape: "serif:900".into(), ..base() },
+                Some("Invalid drawing style"),
+            ),
+            ("thick pen", NewBoardItem { shape: "thick".into(), ..pen(2) }, None),
             ("shape circle", NewBoardItem { kind: BoardItemKind::Shape, shape: "circle".into(), ..base() }, None),
             (
                 "shape star",
@@ -2093,8 +2113,8 @@ mod tests {
         ]);
         assert_eq!(got["keyhub"], CardLook::Centre);
         assert_eq!(got["frontend"], CardLook::Branch);
-        assert_eq!(got["auth"], CardLook::Plain);
-        assert_eq!(got["tokens"], CardLook::Plain);
+        assert_eq!(got["auth"], CardLook::Branch);
+        assert_eq!(got["tokens"], CardLook::Branch);
         assert!(!got.contains_key("loose"), "cards no curve touches are left out");
     }
 
@@ -2104,7 +2124,7 @@ mod tests {
         let got = looks(vec![curve("l2", "frontend", "auth", 2), curve("l3", "auth", "tokens", 3)]);
         assert_eq!(got["frontend"], CardLook::Centre);
         assert_eq!(got["auth"], CardLook::Branch);
-        assert_eq!(got["tokens"], CardLook::Plain);
+        assert_eq!(got["tokens"], CardLook::Branch);
     }
 
     #[test]

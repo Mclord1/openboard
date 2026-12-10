@@ -689,11 +689,19 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
         return CGPoint(x: center.x + dx * scale, y: center.y + dy * scale)
     }
 
-    static func arrowPath(from start: CGPoint, to end: CGPoint, head: Double = 10) -> CGPath {
+    static func arrowPath(from start: CGPoint, to end: CGPoint, head: Double = 10, curved: Bool = false) -> CGPath {
         let path = CGMutablePath()
         path.move(to: start)
-        path.addLine(to: end)
-        let angle = atan2(end.y - start.y, end.x - start.x)
+        let dx = end.x - start.x, dy = end.y - start.y
+        let control = CGPoint(x: (start.x + end.x) / 2 + dy * 0.24,
+                              y: (start.y + end.y) / 2 - dx * 0.24)
+        if curved {
+            path.addQuadCurve(to: end, control: control)
+        } else {
+            path.addLine(to: end)
+        }
+        let tangent = curved ? control : start
+        let angle = atan2(end.y - tangent.y, end.x - tangent.x)
         for side in [-1.0, 1.0] {
             let wing = angle + .pi - side * 0.45
             path.move(to: end)
@@ -708,11 +716,11 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
             shape.path = nil
             return
         }
-        let box = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
-                         width: abs(end.x - start.x), height: abs(end.y - start.y)).insetBy(dx: -12, dy: -12)
+        let path = linePath(record.item, from: start, to: end)
+        let box = path.boundingBoxOfPath.insetBy(dx: -12, dy: -12)
         shape.frame = box
         var move = CGAffineTransform(translationX: -box.minX, y: -box.minY)
-        shape.path = linePath(record.item, from: start, to: end).copy(using: &move)
+        shape.path = path.copy(using: &move)
         foldLayer(record, folded: isFolded(record.item))
         if let caption = record.caption {
             let size = labelSize(record.item.text)
@@ -966,7 +974,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
 
     private func arrowBounds(_ arrow: BoardItem) -> CGRect? {
         guard let (start, end) = arrowEnds(arrow) else { return nil }
-        return CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+        return linePath(arrow, from: start, to: end).boundingBoxOfPath
     }
 
     // MARK: The view: pan, zoom, dots
@@ -1316,7 +1324,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
         for id in order.reversed() {
             guard let item = items[id], !isFolded(item) else { continue }
             switch item.kind {
-            case .arrow where item.shape == "curve":
+            case .arrow where !item.shape.isEmpty:
                 // A curve is hit within 8 points of its line, or the usual reach when zoomed out.
                 if let (start, end) = arrowEnds(item),
                    linePath(item, from: start, to: end)
@@ -1328,9 +1336,10 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
                 if let (start, end) = arrowEnds(item), Self.distance(point, toSegment: start, end) <= reach { return item }
             case .pen:
                 let box = rect(of: id)
-                guard box.insetBy(dx: -reach, dy: -reach).contains(point) else { continue }
+                let pickRadius = reach + BoardPainter.penWidth(item.shape) / 2
+                guard box.insetBy(dx: -pickRadius, dy: -pickRadius).contains(point) else { continue }
                 let points = item.points.map { CGPoint(x: box.minX + Double($0.x), y: box.minY + Double($0.y)) }
-                if zip(points, points.dropFirst()).contains(where: { Self.distance(point, toSegment: $0, $1) <= reach + 1.2 }) {
+                if zip(points, points.dropFirst()).contains(where: { Self.distance(point, toSegment: $0, $1) <= pickRadius }) {
                     return item
                 }
             default:
@@ -1376,6 +1385,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
         case moving(Move)
         case resizing(id: String, anchor: CGPoint, start: CGRect)
         case marquee(start: CGPoint, base: Set<String>)
+        case shape(start: CGPoint)
         case pen([CGPoint])
         case arrow(from: String, target: String?, end: CGPoint)
         /// The mouse went down on a mind map toggle. It flips when the mouse comes up on it.
@@ -1439,13 +1449,20 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
                 setSelection([hit.id])
                 gesture = .pressed(start: point, item: hit.id, narrowTo: nil)
             }
-        case .note, .shape, .text, .section:
+        case .note, .text, .section:
             if let kind = editor.tool.kind { add(kind, at: point) }
+        case .shape:
+            gesture = .shape(start: point)
+            model?.boardBusy = true
+            sketchLayer.strokeColor = BoardPalette.wordsOnFill.cgColor
+            sketchLayer.fillColor = BoardPalette.fill(editor.color(for: .shape)).withAlphaComponent(0.65).cgColor
+            sketchLayer.lineWidth = 1.5
+            sketchLayer.isHidden = false
         case .pen:
             gesture = .pen([point])
             model?.boardBusy = true
             sketchLayer.strokeColor = BoardPalette.ink(editor.color(for: .pen), dark: isDark).cgColor
-            sketchLayer.lineWidth = 2.4
+            sketchLayer.lineWidth = BoardPainter.penWidth(editor.penStyle)
             sketchLayer.path = nil
             sketchLayer.isHidden = false
         case .arrow:
@@ -1511,6 +1528,9 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
                 }
             }.map(\.id)
             setSelection(base.union(inside))
+        case .shape(let start):
+            guard let editor else { return }
+            sketchLayer.path = BoardPainter.shapePath(editor.shape, in: shapeBox(from: start, to: point))
         case .pen(var points):
             if let last = points.last, hypot(point.x - last.x, point.y - last.y) * zoom >= 1.5 {
                 points.append(point)
@@ -1524,7 +1544,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
             if let hit = item(at: point), hit.kind != .arrow, hit.id != from { target = hit.id }
             gesture = .arrow(from: from, target: target, end: point)
             let start = Self.edgePoint(of: rect(of: from), toward: point)
-            sketchLayer.path = Self.arrowPath(from: start, to: point)
+            sketchLayer.path = Self.arrowPath(from: start, to: point, curved: editor?.arrowStyle == "curved-arrow")
             if let target {
                 let box = rect(of: target).insetBy(dx: -4 / zoom, dy: -4 / zoom)
                 targetLayer.path = CGPath(roundedRect: box, cornerWidth: 14, cornerHeight: 14, transform: nil)
@@ -1548,6 +1568,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
         CATransaction.setDisableActions(true)
         sketchLayer.isHidden = true
         sketchLayer.path = nil
+        sketchLayer.fillColor = nil
         targetLayer.isHidden = true
         marqueeLayer.isHidden = true
         CATransaction.commit()
@@ -1573,12 +1594,16 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
             model?.updateBoardItems([BoardItemChange(item: item, rect: box.integral)])
             liveRects = [:]
             forceReplace()
+        case .shape(let start):
+            let end = boardPoint(event)
+            guard hypot(end.x - start.x, end.y - start.y) * scrollView.magnification > 3 else { return }
+            add(.shape, at: start, drawnBox: shapeBox(from: start, to: end))
         case .pen(let points):
             commitPen(points)
         case .arrow(let from, let target, _):
             guard let target, target != from else { return }
             let arrow = NewBoardItem(refName: nil, kind: .arrow, x: 0, y: 0, width: 0, height: 0, text: "",
-                                     color: editor?.color(for: .arrow) ?? "ink", shape: "", points: [], from: from, to: target)
+                                     color: editor?.color(for: .arrow) ?? "ink", shape: editor?.arrowStyle ?? "", points: [], from: from, to: target)
             model?.addBoardItems([arrow])
             syncFromModel()
         }
@@ -1719,32 +1744,39 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
         if relative.count < 2 { relative.append(BoardPoint(x: min(Int64(box.width), relative[0].x + 1), y: relative[0].y)) }
         let pen = NewBoardItem(refName: nil, kind: .pen, x: Int64(box.minX), y: Int64(box.minY),
                                width: Int64(box.width), height: Int64(box.height), text: "",
-                               color: editor.color(for: .pen), shape: "", points: relative, from: nil, to: nil)
+                               color: editor.color(for: .pen), shape: editor.penStyle, points: relative, from: nil, to: nil)
         model.addBoardItems([pen])
         syncFromModel()
     }
 
+    private func shapeBox(from start: CGPoint, to end: CGPoint) -> CGRect {
+        let width = abs(end.x - start.x).rounded().clamped(to: 24...4_000)
+        let height = abs(end.y - start.y).rounded().clamped(to: 24...4_000)
+        return CGRect(x: end.x < start.x ? start.x - width : start.x,
+                      y: end.y < start.y ? start.y - height : start.y, width: width, height: height)
+    }
+
     /// Adds an item centred where the person clicked (OB-WB-6-FE AC 1), then starts typing in it.
-    func add(_ kind: BoardItemKind, at point: CGPoint) {
+    func add(_ kind: BoardItemKind, at point: CGPoint, drawnBox: CGRect? = nil) {
         guard let model, let editor else { return }
         let size: CGSize = switch kind {
         case .note: CGSize(width: 160, height: 120)
-        case .shape: CGSize(width: 200, height: 96)
+        case .shape: drawnBox?.size ?? CGSize(width: 200, height: 96)
         case .section: CGSize(width: 480, height: 320)
-        default: CGSize(width: 200, height: 30)
+        default: CGSize(width: 200, height: max(30, Double(editor.textSize) * 1.5))
         }
-        let x = (point.x - size.width / 2).rounded().clamped(to: -100_000...100_000)
-        let y = (point.y - size.height / 2).rounded().clamped(to: -100_000...100_000)
+        let x = (drawnBox?.minX ?? (point.x - size.width / 2)).rounded().clamped(to: -100_000...100_000)
+        let y = (drawnBox?.minY ?? (point.y - size.height / 2)).rounded().clamped(to: -100_000...100_000)
         let new = NewBoardItem(refName: nil, kind: kind, x: Int64(x), y: Int64(y), width: Int64(size.width),
                                height: Int64(size.height), text: kind == .section ? "Section" : "",
-                               color: editor.color(for: kind), shape: kind == .shape ? "rounded" : "",
+                               color: editor.color(for: kind), shape: kind == .shape ? editor.shape : kind == .text ? editor.textStyle : "",
                                points: [], from: nil, to: nil)
         // A full board keeps the tool chosen and adds nothing (OB-WB-6-FE error 1).
         guard let saved = model.addBoardItems([new])?.first else { return }
         if !editor.tool.staysChosen { editor.tool = .select }
         syncFromModel()
         setSelection([saved.id])
-        beginEditing(saved.id, selectsAll: kind == .section)
+        if drawnBox == nil { beginEditing(saved.id, selectsAll: kind == .section) }
     }
 
     // MARK: Keys and menu commands
@@ -2000,10 +2032,11 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
 
     /// The dock's colour in brainstorm mode also colours the note being typed in, so the next note copies it.
     func recolorBrainstormNote(_ name: String) {
-        guard let edit = editing, edit.kind == .note, let item = items[edit.id], item.color != name, let model else { return }
-        guard let saved = model.updateBoardItems([BoardItemChange(item: item, color: name)])?.first else { return }
-        editing?.startVersion = saved.version
-        editor?.typingNoteColor = saved.color
+        guard let edit = editing, edit.kind == .note, let model else { return }
+        let changes = model.boardColorChanges([edit.id], to: name)
+        guard !changes.isEmpty, let saved = model.updateBoardItems(changes) else { return }
+        if let note = saved.first(where: { $0.id == edit.id }) { editing?.startVersion = note.version }
+        editor?.typingNoteColor = name
         syncFromModel()
     }
 
@@ -2064,7 +2097,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
         let font: NSFont = switch kind {
         case .section: .systemFont(ofSize: 13, weight: .bold)
         case .arrow: .systemFont(ofSize: 12, weight: .medium)
-        case .text: .systemFont(ofSize: 18, weight: .bold)
+        case .text: BoardFont.text(item.shape)
         default: .systemFont(ofSize: 14, weight: .medium)
         }
         var color = kind == .note || kind == .shape ? BoardPalette.wordsOnFill : BoardPalette.ink(item.color, dark: isDark)
@@ -2176,7 +2209,7 @@ final class BoardCanvas: NSView, NSTextViewDelegate {
                                      collapsed: expanding ? false : nil)
         if edit.kind == .text, let item = items[edit.id] {
             // Text grows with its words (Design Brief G5).
-            let measured = BoardPainter.measure(text, font: BoardFont.words(for: .words, kind: .text), width: 600)
+            let measured = BoardPainter.measure(text, font: BoardFont.words(for: .words, kind: .text, style: item.shape), width: 600)
             let width = Int64(ceil(measured.width) + 8).clamped(to: 24...4_000)
             let height = Int64(ceil(measured.height) + 6).clamped(to: 24...4_000)
             if width != item.width || height != item.height {
@@ -2608,7 +2641,9 @@ extension BoardCanvas {
     /// A straight arrow with a head, or a curve: an S-shaped line with no head (R-WB-10). Both ends
     /// leave flat, `d` across, where `d` is half the gap but at least 24.
     func linePath(_ item: BoardItem, from start: CGPoint, to end: CGPoint) -> CGPath {
-        guard item.shape == "curve" else { return Self.arrowPath(from: start, to: end) }
+        guard item.shape == "curve" else {
+            return Self.arrowPath(from: start, to: end, curved: item.shape == "curved-arrow")
+        }
         let d = max(24, abs(end.x - start.x) / 2)
         let path = CGMutablePath()
         path.move(to: start)

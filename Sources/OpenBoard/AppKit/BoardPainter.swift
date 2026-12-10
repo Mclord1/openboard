@@ -67,7 +67,7 @@ nonisolated struct PictureSpec: Sendable, Equatable {
     /// card's bottom edge: the underline plus 6 points (R-WB-16). Zero for every other item.
     var bottomGap = 0.0
 
-    static let penPadding = 3.0
+    static let penPadding = 5.0
     static let noteInset = 14.0
     static let maxPixels = 2_600_000.0
     /// The longest side a picture may have. The screen's graphics chip draws nothing past 16,384
@@ -86,13 +86,26 @@ nonisolated struct PictureSpec: Sendable, Equatable {
 
 /// The fonts of the board. Sizes follow the Design Brief.
 nonisolated enum BoardFont {
-    static func words(for look: PictureSpec.Look, kind: BoardItemKind) -> CTFont {
+    static func text(_ style: String) -> NSFont {
+        let parts = style.split(separator: ":")
+        let size = parts.last.flatMap { Double($0) } ?? 18
+        let font = NSFont.systemFont(ofSize: size, weight: .bold)
+        let design: NSFontDescriptor.SystemDesign = switch parts.first {
+        case "serif": .serif
+        case "mono": .monospaced
+        case "rounded": .rounded
+        default: .default
+        }
+        return font.fontDescriptor.withDesign(design).flatMap { NSFont(descriptor: $0, size: size) } ?? font
+    }
+
+    static func words(for look: PictureSpec.Look, kind: BoardItemKind, style: String = "") -> CTFont {
         switch look {
         case .title: NSFont.systemFont(ofSize: 13, weight: .bold) as CTFont
         case .label: NSFont.systemFont(ofSize: 12, weight: .medium) as CTFont
         default:
             kind == .text
-                ? NSFont.systemFont(ofSize: 18, weight: .bold) as CTFont
+                ? text(style) as CTFont
                 : NSFont.systemFont(ofSize: 14, weight: .medium) as CTFont
         }
     }
@@ -118,10 +131,10 @@ nonisolated enum BoardPainter {
         case .words:
             let inset = kind == .text ? 2.0 : spec.wordsInset
             if spec.bottomGap > 0 {
-                drawWords(spec.text, in: box.insetBy(dx: inset, dy: 0), font: BoardFont.words(for: .words, kind: kind),
+                drawWords(spec.text, in: box.insetBy(dx: inset, dy: 0), font: BoardFont.words(for: .words, kind: kind, style: spec.shape),
                           color: spec.words.cgColor, centered: true, context: context, bottomGap: spec.bottomGap)
             } else {
-                drawWords(spec.text, in: box.insetBy(dx: inset, dy: inset), font: BoardFont.words(for: .words, kind: kind),
+                drawWords(spec.text, in: box.insetBy(dx: inset, dy: inset), font: BoardFont.words(for: .words, kind: kind, style: spec.shape),
                           color: spec.words.cgColor, centered: spec.centred, context: context)
             }
         case .shape:
@@ -165,7 +178,7 @@ nonisolated enum BoardPainter {
                 context.addLine(to: CGPoint(x: point.x + padding, y: point.y + padding))
             }
             context.setStrokeColor(spec.ink.cgColor)
-            context.setLineWidth(2.4)
+            context.setLineWidth(penWidth(spec.shape))
             context.setLineCap(.round)
             context.setLineJoin(.round)
             context.strokePath()
@@ -174,6 +187,14 @@ nonisolated enum BoardPainter {
     }
 
     /// One line of words centred in a small box, such as a collapsed toggle's count.
+    static func penWidth(_ style: String) -> CGFloat {
+        switch style {
+        case "thin": 1.2
+        case "thick": 7
+        default: 2.4
+        }
+    }
+
     static func paintLabel(_ text: String, size: CGSize, font: CTFont, color: RGBA, scale: Double) -> CGImage? {
         let width = max(1, Int((size.width * scale).rounded(.up)))
         let height = max(1, Int((size.height * scale).rounded(.up)))

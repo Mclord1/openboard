@@ -164,13 +164,17 @@ pub const TOOLS: &[Tool] = &[
                                 "text": { "type": "string", "description": "Words, a section title, or an arrow label" },
                                 "color": {
                                     "type": "string",
-                                    "enum": ["yellow", "peach", "pink", "green", "blue", "purple", "white", "ink", "red"],
-                                    "description": "Notes, shapes and sections take yellow to white. Text, arrows and pen lines take ink, red, blue, green or purple."
+                                    "enum": ["yellow", "peach", "pink", "green", "blue", "purple", "white", "ink", "black", "red", "orange", "teal"],
+                                    "description": "Notes, shapes and sections take yellow to white. Text, arrows and pen lines take ink, black, white, red, orange, yellow, green, blue, purple, pink or teal."
                                 },
                                 "shape": {
                                     "type": "string",
-                                    "enum": ["box", "rounded", "circle", "diamond", "curve"],
-                                    "description": "Shapes take box, rounded, circle or diamond. Arrows take no shape (straight, with a head) or curve (a mind map link with no head). Other kinds take none."
+                                    "enum": ["box", "rounded", "circle", "diamond", "curve", "curved-arrow", "thin", "medium", "thick",
+                                        "system:14", "system:18", "system:24", "system:32", "system:48",
+                                        "serif:14", "serif:18", "serif:24", "serif:32", "serif:48",
+                                        "mono:14", "mono:18", "mono:24", "mono:32", "mono:48",
+                                        "rounded:14", "rounded:18", "rounded:24", "rounded:32", "rounded:48"],
+                                    "description": "Shapes take box, rounded, circle or diamond. Arrows take no shape for straight, curved-arrow for a curved arrowhead, or curve for a mind map link. Pen takes thin, medium or thick. Text takes a font and size such as serif:24."
                                 },
                                 "collapsed": { "type": "boolean", "description": "Notes only: hide the mind map cards under this one" },
                                 "points": {
@@ -211,7 +215,7 @@ pub const TOOLS: &[Tool] = &[
                                 "height": { "type": "integer" },
                                 "text": { "type": "string" },
                                 "color": { "type": "string" },
-                                "shape": { "type": "string", "description": "Shapes: box, rounded, circle or diamond. Arrows: empty or curve." },
+                                "shape": { "type": "string", "description": "Shapes: box, rounded, circle or diamond. Arrows: empty, curved-arrow or curve. Pen: empty, thin, medium or thick. Text: empty or font:size." },
                                 "collapsed": { "type": "boolean", "description": "Notes only: hide the mind map cards under this one" },
                                 "points": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } }
                             },
