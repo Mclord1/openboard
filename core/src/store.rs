@@ -250,10 +250,7 @@ impl ProjectStore {
             return Err(CoreError::not_found(&project_id));
         }
         let lanes = db::lanes(&connection, &project_id)?;
-        let position = match status {
-            TaskStatus::Done => lanes.len(),
-            _ => lanes.iter().position(|lane| lane.status == TaskStatus::Done).unwrap_or(lanes.len()),
-        };
+        let position = default_lane_index(&lanes, status);
         let mut order: Vec<String> = lanes.into_iter().map(|lane| lane.id).collect();
         let lane = Lane { id: db::new_id(), project_id, name, status, sort_order: 0 };
         order.insert(position, lane.id.clone());
@@ -278,18 +275,8 @@ impl ProjectStore {
     pub fn set_lane_status(&self, id: String, status: TaskStatus) -> Result<Lane, CoreError> {
         let mut connection = self.connection();
         let lane = db::lane(&connection, &id)?;
-        if lane.status == TaskStatus::Backlog || status == TaskStatus::Backlog {
-            return Err(CoreError::invalid(
-                "The backlog stays the backlog. Other lanes can be To Do, In Progress, or Done.",
-            ));
-        }
-        let lane = Lane { status, ..lane };
         let transaction = connection.transaction()?;
-        db::upsert_lane(&transaction, &lane)?;
-        for task_id in db::task_ids_in_lane(&transaction, &lane.id)? {
-            let task = db::task(&transaction, &task_id)?.with_status(status);
-            db::upsert_task(&transaction, &task)?;
-        }
+        let lane = set_lane_status(&transaction, lane, status)?;
         transaction.commit()?;
         Ok(lane)
     }
@@ -669,6 +656,30 @@ impl ProjectStore {
     pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Where a new lane goes unless told otherwise: Done lanes last, others in front of the first Done lane.
+pub(crate) fn default_lane_index(lanes: &[Lane], status: TaskStatus) -> usize {
+    match status {
+        TaskStatus::Done => lanes.len(),
+        _ => lanes.iter().position(|lane| lane.status == TaskStatus::Done).unwrap_or(lanes.len()),
+    }
+}
+
+/// Saves the lane with a new status, and the status of every task in it.
+pub(crate) fn set_lane_status(connection: &Connection, lane: Lane, status: TaskStatus) -> Result<Lane, CoreError> {
+    if lane.status == TaskStatus::Backlog || status == TaskStatus::Backlog {
+        return Err(CoreError::invalid(
+            "The backlog stays the backlog. Other lanes can be To Do, In Progress, or Done.",
+        ));
+    }
+    let lane = Lane { status, ..lane };
+    db::upsert_lane(connection, &lane)?;
+    for task_id in db::task_ids_in_lane(connection, &lane.id)? {
+        let task = db::task(connection, &task_id)?.with_status(status);
+        db::upsert_task(connection, &task)?;
+    }
+    Ok(lane)
 }
 
 fn record(connection: &Connection, task_id: &str, field: &str, old: &str, new: &str) -> Result<(), CoreError> {

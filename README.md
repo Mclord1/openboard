@@ -51,8 +51,8 @@ then CPU and memory a minute after launch with the window open.
 - **Settings**: light, dark, or system; accent color; card density and what cards show; ten app
   icons in black and white.
 - **Agents**: the `openboard` command and its MCP server let Claude, Codex, or any agent list,
-  add, edit, move, and archive work items. The app shows each change within a second. See
-  [AGENTS.md](AGENTS.md).
+  add, edit, move, archive, and delete work items, and set up whole projects: modules, labels, and
+  lanes. The app shows each change within a second. See [AGENTS.md](AGENTS.md).
 - **Keyboard first**: every action has a menu item and a shortcut.
 
 Try it with test data: File › Import… and pick `samples/sample-data.json`.
@@ -127,11 +127,12 @@ build output.
 ```bash
 openboard help                                  # the guide, for people and agents
 openboard add WEB "Fix the footer links" --label Bug
+openboard lane add WEB "In Review" --status doing --before Done
 claude mcp add openboard -- openboard mcp       # or any MCP client
 ```
 
-Agents use the same names and rules as the app, and archive instead of delete. The full guide is
-[AGENTS.md](AGENTS.md).
+Agents use the same names and rules as the app. They can delete too, for good: the command asks for
+`--yes`, the MCP tools don't. The full guide is [AGENTS.md](AGENTS.md).
 
 ## How it's built
 

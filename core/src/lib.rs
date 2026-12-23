@@ -7,6 +7,7 @@ mod error;
 mod model;
 pub mod previous;
 mod search;
+mod setup;
 mod store;
 mod transfer;
 mod whiteboard;
