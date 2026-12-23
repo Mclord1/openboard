@@ -18,7 +18,7 @@ The app has two layers. Think of a car: the engine and the dashboard.
 2. The **dashboard** is the window you see. On a Mac it is SwiftUI, in `Sources/OpenBoard/`. On Linux it is GTK 4, in `linux/`.
 3. A tool called UniFFI writes the "wiring" between them. It turns Rust functions into Swift code. `build.sh` runs it every build.
 4. The data is a SQLite file. SQLite is a small database that lives in a single file.
-5. The `openboard` command lets AI agents read and change tasks. It is the same program as the app, started under another name.
+5. The `openboard` command lets AI agents read and change tasks. They can also set up projects. It is the same program as the app, started under another name.
 
 So a click in the window calls Swift. Swift calls the Rust engine. The engine checks the rules and writes the file. The window then reloads.
 
@@ -61,6 +61,8 @@ The app also checks the file once a second. If an agent changed it, the window u
 | `src/transfer.rs` | Export and import as JSON. |
 | `src/search.rs` | The ⌘K search. Every word must match somewhere. |
 | `src/agent.rs` | The tools agents use, the MCP server and the command parser. |
+| `src/agent/setup.rs` | The agent tools and commands for projects, modules, labels and lanes. |
+| `src/setup.rs` | The rules behind them: all or none, no repeated names, known colours. |
 | `src/cli.rs` | Runs the `openboard` command. |
 | `src/previous.rs` | Reads older data so nothing is lost. |
 | `src/error.rs` | The error types. |
@@ -130,6 +132,7 @@ Each new feature gets a row here and a folder in `documents/features/`.
 | Module | Folder | State |
 |---|---|---|
 | Project whiteboard | `documents/features/whiteboard/project-whiteboard/` | The engine and the Mac screens are built: the canvas, the dock, brainstorm mode and Tidy Up. Linux has no whiteboard yet. |
+| Agents: project setup | `documents/features/agents/project-setup/` | Built, tested and installed as 0.1.4. |
 | App window: title bar double-click | `documents/features/app-window/title-bar-zoom/` | Spec approved and built on `feature/title-bar-zoom`, waiting for Shield. A double-click on the top strip follows the Mac title bar setting. The code is in `AppKit/MainWindow.swift`. |
 
 ## Changelog
@@ -141,3 +144,4 @@ Each new feature gets a row here and a folder in `documents/features/`.
 | 2026-12-07 | Added the whiteboard's Mac files, with brainstorm mode and Tidy Up, and updated the module row. |
 | 2026-12-08 | Added the app window module row for the title bar double-click spec. |
 | 2026-12-08 | Built the title bar double-click and updated its module row. |
+| 2026-12-23 | Added the agent tools for project setup and deleting. |
