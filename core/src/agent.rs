@@ -11,8 +11,11 @@ use serde_json::{Map, Value, json};
 
 use crate::error::CoreError;
 use crate::model::{Lane, Module, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
+use crate::setup::status_word;
 use crate::store::ProjectStore;
 use crate::whiteboard::{self, BoardItem, BoardItemChange, BoardItemKind, BoardPoint, NewBoardItem};
+
+mod setup;
 
 const AGENTS_MD: &str = include_str!("../../AGENTS.md");
 /// Where the guide ends in `AGENTS.md`; what follows is for people and agents changing OpenBoard's code.
@@ -31,14 +34,18 @@ pub struct Tool {
     pub schema: fn() -> Value,
 }
 
-/// The tools MCP clients see. Deleting is left out on purpose: agents archive, which the user can undo
-/// in the app. The command has `delete` with `--yes`. Removing whiteboard items is left out the same
-/// way: the command has `board remove` with `--yes`.
-pub const TOOLS: &[Tool] = &[
+/// The tools for tasks and the whiteboard. `tools` adds the ones that set up projects. Mclord decided
+/// (December 2026) that agents may delete over MCP too; the command still asks for `--yes`.
+const TOOLS: &[Tool] = &[
     Tool {
         name: "list_projects",
         description: "List the projects with their keys (WEB in WEB-12), task counts, lanes, labels, and modules.",
-        schema: || json!({ "type": "object", "properties": {} }),
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": { "archived": { "type": "boolean", "description": "List the archived projects instead" } }
+            })
+        },
     },
     Tool {
         name: "list_tasks",
@@ -242,14 +249,47 @@ pub const TOOLS: &[Tool] = &[
             })
         },
     },
+    Tool {
+        name: "delete_task",
+        description: "Delete a work item and its history for good. It can't be undone. Prefer archive_task unless the user asked to delete.",
+        schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
+    },
+    Tool {
+        name: "remove_board_items",
+        description: "Delete whiteboard items for good, with the arrows joined to them. It can't be undone. Only when the user asked.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project key, like WEB" },
+                    "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                },
+                "required": ["project", "ids"]
+            })
+        },
+    },
 ];
 
-/// Runs one tool. `delete_task` and `remove_board_items` are here too, for the command; MCP clients
-/// don't see them.
+/// Every tool MCP clients see.
+pub fn tools() -> impl Iterator<Item = &'static Tool> {
+    TOOLS.iter().chain(setup::TOOLS)
+}
+
+/// What a client may do without asking its user, in MCP's own words.
+fn annotations(tool: &str) -> Value {
+    let starts = |words: &[&str]| words.iter().any(|word| tool.starts_with(word));
+    if starts(&["list_", "get_", "search_"]) {
+        json!({ "readOnlyHint": true })
+    } else {
+        json!({ "readOnlyHint": false, "destructiveHint": starts(&["delete_", "remove_"]) })
+    }
+}
+
+/// Runs one tool.
 pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value, CoreError> {
     let args = Args(args.as_object().cloned().unwrap_or_default());
     match tool {
-        "list_projects" => list_projects(store),
+        "list_projects" => list_projects(store, &args),
         "list_tasks" => list_tasks(store, &args),
         "get_task" => get_task(store, &args),
         "search_tasks" => search_tasks(store, &args),
@@ -263,7 +303,8 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "update_board_items" => update_board_items(store, &args),
         "restack_board_item" => restack_board_item(store, &args),
         "remove_board_items" => remove_board_items(store, &args),
-        other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
+        other => setup::call(store, other, &args)
+            .unwrap_or_else(|| Err(CoreError::invalid(format!("Unknown tool '{other}'.")))),
     }
 }
 
@@ -353,14 +394,7 @@ impl Context {
         if let Some(lane) = self.lanes.iter().find(|lane| lane.name.to_lowercase() == wanted) {
             return Ok(lane);
         }
-        let status = match wanted.replace(['-', '_'], " ").as_str() {
-            "backlog" => Some(TaskStatus::Backlog),
-            "todo" | "to do" => Some(TaskStatus::Todo),
-            "doing" | "in progress" | "started" => Some(TaskStatus::Doing),
-            "done" | "complete" | "completed" | "closed" => Some(TaskStatus::Done),
-            _ => None,
-        };
-        status.and_then(|status| self.lanes.iter().find(|lane| lane.status == status)).ok_or_else(|| {
+        status_word(&wanted).and_then(|status| self.lanes.iter().find(|lane| lane.status == status)).ok_or_else(|| {
             let names: Vec<&str> = self.lanes.iter().map(|lane| lane.name.as_str()).collect();
             CoreError::invalid(format!("No lane '{wanted}' in {}. Lanes: {}.", self.project.key, names.join(", ")))
         })
@@ -425,7 +459,7 @@ fn project_by_key(store: &ProjectStore, key: &str) -> Result<Project, CoreError>
         .ok_or_else(|| {
             let keys: Vec<String> =
                 projects.iter().filter(|p| !p.archived).map(|p| format!("{} ({})", p.key, p.name)).collect();
-            let known = if keys.is_empty() { "none yet; create one in the app".to_string() } else { keys.join(", ") };
+            let known = if keys.is_empty() { "none yet".to_string() } else { keys.join(", ") };
             CoreError::invalid(format!("No project '{key}'. Projects: {known}."))
         })
 }
@@ -460,9 +494,10 @@ fn parse_kind(text: &str) -> Result<TaskKind, CoreError> {
         .ok_or_else(|| CoreError::invalid(format!("Type '{text}' is not one of task, bug, feature, improvement.")))
 }
 
-fn list_projects(store: &ProjectStore) -> Result<Value, CoreError> {
+fn list_projects(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let mut projects = Vec::new();
-    for project in store.projects(false)? {
+    let archived = args.flag("archived");
+    for project in store.projects(archived)?.into_iter().filter(|project| project.archived == archived) {
         let context = Context::load(store, project)?;
         let tasks = store.tasks(context.project.id.clone())?;
         let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
@@ -643,7 +678,7 @@ fn delete_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
 
 /// The most items one agent call may add or change. The app has no such cap, so it can move a section
 /// holding many items in one step.
-const MAX_BOARD_BATCH: usize = 50;
+const MAX_BATCH: usize = 50;
 const BOARD_USAGE: &str = "board <PROJECT> | board add <PROJECT> <KIND> [--text …] [--x …] [--y …] [--width …] [--height …] \
      [--color …] | board add <PROJECT> --items '<JSON>' | board edit <PROJECT> <ID> --version <N> [--text …] … | \
      board edit <PROJECT> --items '<JSON>' | board restack <ID> <INDEX> --version <N> | board remove <PROJECT> <ID>… --yes";
@@ -680,9 +715,13 @@ fn board_json(items: &[BoardItem]) -> Value {
     json!(items.iter().map(board_item_json).collect::<Vec<_>>())
 }
 
-/// The `items` list of a board call: a JSON array, or a string holding one (from `--items`).
 fn board_batch(args: &Args) -> Result<Vec<Map<String, Value>>, CoreError> {
-    let not_a_list = || CoreError::invalid("'items' must be a JSON array of items, like [{\"kind\": \"note\", …}].");
+    batch(args, "[{\"kind\": \"note\", …}]")
+}
+
+/// The `items` list of a call: a JSON array, or a string holding one (from `--items`).
+fn batch(args: &Args, example: &str) -> Result<Vec<Map<String, Value>>, CoreError> {
+    let not_a_list = || CoreError::invalid(format!("'items' must be a JSON array of items, like {example}."));
     let items = match args.0.get("items") {
         None => return Err(CoreError::invalid("'items' is required.")),
         Some(Value::Array(items)) => items.clone(),
@@ -695,7 +734,7 @@ fn board_batch(args: &Args) -> Result<Vec<Map<String, Value>>, CoreError> {
     if items.is_empty() {
         return Err(CoreError::invalid("'items' needs at least one item."));
     }
-    if items.len() > MAX_BOARD_BATCH {
+    if items.len() > MAX_BATCH {
         return Err(CoreError::invalid("Send at most 50 items in one call."));
     }
     items
@@ -975,17 +1014,18 @@ pub fn handle_mcp(store: &Arc<ProjectStore>, message: &Value) -> Option<Value> {
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
-            "tools": TOOLS.iter().map(|tool| json!({
+            "tools": tools().map(|tool| json!({
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": (tool.schema)(),
+                "annotations": annotations(tool.name),
             })).collect::<Vec<_>>()
         })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             // Tool errors are answers the agent can read and fix, not protocol errors.
-            let (text, is_error) = if TOOLS.iter().any(|tool| tool.name == name) {
+            let (text, is_error) = if tools().any(|tool| tool.name == name) {
                 match call(store, name, &args) {
                     Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
                     Err(error) => (error.to_string(), true),
@@ -1136,6 +1176,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             "delete_task"
         }
         "board" => return parse_board_command(&positional, &mut options),
+        "project" | "module" | "label" | "lane" => return setup::parse(command, &positional, &mut options),
         other => return Err(CoreError::invalid(format!("Unknown command '{other}'. Run `openboard help`."))),
     };
     Ok(Command::Tool(tool, Value::Object(options)))
@@ -1300,7 +1341,6 @@ mod tests {
         assert!(run(&store, "restore_task", json!({ "id": "WEB-1" })).unwrap().get("archived").is_none());
         assert_eq!(run(&store, "list_tasks", json!({ "project": "WEB" })).unwrap().as_array().unwrap().len(), 1);
         assert_eq!(run(&store, "delete_task", json!({ "id": "WEB-1" })).unwrap()["deleted"], "WEB-1");
-        assert!(!TOOLS.iter().any(|tool| tool.name == "delete_task"));
     }
 
     fn argv(line: &str) -> Vec<String> {
@@ -1381,9 +1421,38 @@ mod tests {
                 "list_board",
                 "add_board_items",
                 "update_board_items",
-                "restack_board_item"
+                "restack_board_item",
+                "delete_task",
+                "remove_board_items",
+                "get_project",
+                "create_project",
+                "update_project",
+                "delete_project",
+                "create_modules",
+                "update_modules",
+                "delete_modules",
+                "create_labels",
+                "update_labels",
+                "delete_labels",
+                "create_lane",
+                "update_lane",
+                "delete_lane"
             ]
         );
+        for name in &names {
+            assert!(guide().contains(&format!("`{name}`")), "the guide doesn't name {name}");
+        }
+        // Clients ask their user before a call marked destructive.
+        let hint = |name: &str, hint: &str| {
+            let tools = list["result"]["tools"].as_array().unwrap();
+            tools.iter().find(|tool| tool["name"] == name).unwrap()["annotations"][hint].clone()
+        };
+        assert_eq!(hint("list_tasks", "readOnlyHint"), true);
+        assert_eq!(hint("get_project", "readOnlyHint"), true);
+        for name in ["delete_task", "remove_board_items", "delete_project", "delete_lane"] {
+            assert_eq!(hint(name, "destructiveHint"), true, "{name}");
+        }
+        assert_eq!(hint("create_labels", "destructiveHint"), false);
 
         let created = handle_mcp(
             &store,
@@ -1394,13 +1463,6 @@ mod tests {
         assert_eq!(created["result"]["isError"], false);
         assert!(created["result"]["content"][0]["text"].as_str().unwrap().contains("WEB-1"));
 
-        let refused = handle_mcp(
-            &store,
-            &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": { "name": "delete_task", "arguments": { "id": "WEB-1" } } }),
-        )
-        .unwrap();
-        assert_eq!(refused["result"]["isError"], true);
         let bad = handle_mcp(
             &store,
             &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
@@ -1408,6 +1470,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad["result"]["isError"], true);
+        let deleted = handle_mcp(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "delete_task", "arguments": { "id": "WEB-1" } } }),
+        )
+        .unwrap();
+        assert_eq!(deleted["result"]["isError"], false);
+        assert!(run(&store, "get_task", json!({ "id": "WEB-1" })).is_err());
+        let missing = handle_mcp(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "drop_everything" } }),
+        )
+        .unwrap();
+        assert_eq!(missing["result"]["isError"], true);
         let unknown = handle_mcp(&store, &json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
     }
@@ -1426,16 +1502,15 @@ mod tests {
     }
 
     #[test]
-    fn mcp_lists_board_tools_but_not_removal() {
+    fn mcp_lists_board_tools_and_removes_items() {
         let store = store();
         let list = handle_mcp(&store, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
         let names: Vec<&str> =
             list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        for tool in ["list_board", "add_board_items", "update_board_items", "restack_board_item"] {
+        for tool in ["list_board", "add_board_items", "update_board_items", "restack_board_item", "remove_board_items"]
+        {
             assert!(names.contains(&tool), "{tool} is missing");
         }
-        assert!(!names.iter().any(|name| name.contains("remove") || name.contains("delete")));
-        // Asking for the hidden tool anyway is refused, and nothing goes.
         let added = run(
             &store,
             "add_board_items",
@@ -1443,12 +1518,10 @@ mod tests {
         )
         .unwrap();
         let id = added[0]["id"].as_str().unwrap();
-        let (is_error, _) = mcp_call(&store, "remove_board_items", json!({ "project": "WEB", "ids": [id] }));
-        assert!(is_error);
-        assert_eq!(run(&store, "list_board", json!({ "project": "WEB" })).unwrap().as_array().unwrap().len(), 1);
-        // The command can remove it.
-        let removed = run(&store, "remove_board_items", json!({ "project": "WEB", "ids": [id] })).unwrap();
-        assert_eq!(removed["removed"], json!([id]));
+        let (is_error, text) = mcp_call(&store, "remove_board_items", json!({ "project": "WEB", "ids": [id] }));
+        assert!(!is_error, "{text}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["removed"], json!([id]));
+        assert_eq!(run(&store, "list_board", json!({ "project": "WEB" })).unwrap(), json!([]));
     }
 
     fn tool_schema(store: &Arc<ProjectStore>, name: &str) -> Value {

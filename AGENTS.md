@@ -7,11 +7,11 @@ shows in the app within a second, and each edit is kept in the task's History.
 ## Names
 
 - Projects have a key: `WEB`. Use it wherever a project is asked for (the name works too).
-- Tasks have an id: `WEB-12` (project key, dash, number). Ids never change.
+- Tasks have an id: `WEB-12` (project key, dash, number). The number never changes.
 - Status is a lane. Use the lane name ("In Progress", "Review") or a status word:
   `backlog`, `todo`, `doing`, `done`. A project may have several lanes of one status.
 - Labels and modules are named per project. Unknown names are refused with the list of real ones;
-  run `openboard projects` to see them. Agents can't create labels or modules.
+  run `openboard projects` to see them, or make them first (see Setting up a project).
 - Priority: `none`, `low`, `medium`, `high`, `urgent`. Type: `task`, `bug`, `feature`, `improvement`.
 - Due dates are `YYYY-MM-DD`.
 
@@ -20,7 +20,7 @@ shows in the app within a second, and each edit is kept in the task's History.
 Every command prints JSON. Errors go to stderr with exit code 1 and say what to fix.
 
 ```
-openboard projects                                  projects, keys, lanes, labels, modules
+openboard projects [--archived]                     projects, keys, lanes, labels, modules
 openboard tasks WEB [--status doing] [--label Bug] [--module Launch] [--all] [--archived]
                                                     open work items in board order (--all adds done,
                                                     --archived lists the archived ones instead)
@@ -43,6 +43,42 @@ Notes are Markdown (headings, lists, `- [ ]` checklists, quotes, code, bold, ita
 
 `--label` repeats; on `edit` it replaces all labels, while `--add-label` and `--remove-label`
 change some. `--append-notes` adds a paragraph to the notes; prefer it to rewriting `--notes`.
+
+## Setting up a project
+
+```
+openboard project WEB                               notes, color, lanes, labels with colors, modules
+openboard project add "Website" [--key WEB] [--color teal] [--icon 🌍] [--notes …]
+openboard project edit WEB [--name …] [--key …] [--color …] [--icon …] [--notes …]
+openboard project archive WEB                       hide it with all its tasks; restore brings it back
+openboard project delete WEB --yes                  delete it and everything in it for good
+
+openboard module add WEB "Launch" [--description …]
+openboard module add WEB --items '[{"name": "Launch", "description": "…"}, …]'
+openboard module edit WEB "Launch" [--name …] [--description …]
+openboard module edit WEB --items '[{"module": "Launch", "name": "Go live"}, …]'
+openboard module delete WEB "Launch" "Beta" --yes
+
+openboard label add WEB "Bug" [--color red]         the same forms as module, with --color
+openboard label edit WEB --items '[{"label": "Bug", "color": "orange"}, …]'
+openboard label delete WEB "Bug" --yes
+
+openboard lane add WEB "In Review" --status doing [--before Done | --after "In Progress"]
+openboard lane edit WEB "In Review" [--name …] [--status …] [--before … | --after …]
+openboard lane delete WEB "In Review" [--move-tasks-to "In Progress"] --yes
+```
+
+- `--items` takes up to 50 modules or labels in one call. All are saved or none.
+- Names must differ within a project, whatever their capitals. An edit names the item as it is now;
+  `name` is the new name.
+- Colors are `indigo`, `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and
+  `gray`. A label without one is blue.
+- A lane's status is `todo`, `doing` or `done`. Every project has one backlog: it can be renamed, not
+  moved, deleted or added to. Without a place, a new lane goes in front of the first done lane.
+- Changing a lane's status changes every task in it: a lane set to `done` completes them all.
+- Changing a project's key changes its task ids: `WEB-12` becomes `SITE-12`.
+- Deleting a module or label keeps its tasks. Deleting a lane needs `--move-tasks-to` when it holds
+  any. Deleting a project deletes its tasks, history and whiteboard, and takes the key, not the name.
 
 ## Whiteboard
 
@@ -82,13 +118,22 @@ openboard board remove WEB <ID>… --yes              remove for good, with the 
 
 ## MCP
 
-Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `list_projects`,
-`list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`, `archive_task`,
-`restore_task`, and for the whiteboard `list_board`, `add_board_items`, `update_board_items` and
-`restack_board_item`. They take the same fields as the command, in snake_case (`append_notes`,
-`add_labels`, `include_done`, `archived`). There is no delete tool: archive instead, which the user
-can undo in the app. There is no tool to remove whiteboard items either; that needs the command and
-the user's go-ahead.
+Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. The tools:
+
+- Tasks: `list_projects`, `list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`,
+  `archive_task`, `restore_task`, `delete_task`.
+- Setup: `get_project`, `create_project`, `update_project`, `delete_project`, `create_modules`,
+  `update_modules`, `delete_modules`, `create_labels`, `update_labels`, `delete_labels`,
+  `create_lane`, `update_lane`, `delete_lane`.
+- Whiteboard: `list_board`, `add_board_items`, `update_board_items`, `restack_board_item`,
+  `remove_board_items`.
+
+They take the same fields as the command, in snake_case (`append_notes`, `add_labels`,
+`include_done`, `move_tasks_to`). Modules and labels go in `items`; deletes take a list of `names`.
+`update_project` archives and restores with `archived` true or false.
+
+The delete tools work at once and can't be undone: there is no `--yes` to stop them. Use one only
+when the user asked for that delete. Otherwise archive, which the user can undo in the app.
 
 ## Good habits
 
@@ -115,7 +160,8 @@ Rust core plus a SwiftUI app, local SQLite data, no server, no Xcode project.
 
 - `core/` Rust crate `openboard-core`: models, rules, SQLite (`rusqlite`, bundled), JSON export and import. All logic and validation live here.
   - `src/store.rs` the `ProjectStore` object exported to Swift; task edits record a `TaskChange` each (the task's history). `src/db.rs` schema migrations and queries. `src/transfer.rs` export and import. `src/search.rs` the ⌘K search: every word must match somewhere (title, notes, id, labels, module, cycle, project), ranked, any script.
-  - `src/agent.rs` what agents use: tools (`list_projects`, `list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`, `archive_task`, `restore_task`, plus `delete_task` for the command only: agents archive instead) that take names people see (`WEB-12`, lane names, label names), the MCP handler, and the command-line parser. `src/bin/openboard.rs` is the `openboard` command (`openboard mcp` serves MCP on stdio). The first part of `AGENTS.md` (above its marker line) is the guide built into the binary (`openboard help`, MCP `instructions`), so keep it in step with the tools.
+  - `src/agent.rs` what agents use: tools for tasks and the whiteboard, `delete_task` included (our fork lets agents delete over MCP; those tools carry `destructiveHint`), that take names people see (`WEB-12`, lane names, label names), the MCP handler, and the command-line parser. `src/bin/openboard.rs` is the `openboard` command (`openboard mcp` serves MCP on stdio). The first part of `AGENTS.md` (above its marker line) is the guide built into the binary (`openboard help`, MCP `instructions`), so keep it in step with the tools.
+  - `src/setup.rs` and `src/agent/setup.rs` project setup for agents (our fork): the rules (batches saved all or none, unique names, known colors, lane places) and the tools and `project`, `module`, `label`, `lane` commands on top. Not exported to Swift; the app keeps its own looser rules in `store.rs`. Tests in `src/agent/setup/tests.rs`.
   - `src/whiteboard.rs` the project whiteboard (our fork): the `board_item` table, its own upgrade counter in `fork_schema` (never a `MIGRATIONS` step, so upstream steps merge cleanly), every board rule, the version check (`CoreError::Conflict`), and the layout helpers `board_free_spot` and `board_tidy_up`. The agent tools for it live in `agent.rs` under `MARK: Whiteboard`.
 - `Sources/OpenBoardCore/` and `Sources/OpenBoardCoreFFI/include/` are generated by `build.sh` (UniFFI). Never edit them; they are git-ignored.
 - `Sources/OpenBoard/` the SwiftUI app. `AppModel.swift` holds state and calls the store (projects, labels, modules, and lanes in `AppModel+Projects.swift`; work items, export, and import in `AppModel+Tasks.swift`); views stay thin. The loaded arrays are written only in `AppModel.swift` (`reload`, the `replaceLocally` helpers), and `attempt` wraps every store call so a failure shows as `errorMessage`. `Entry.swift` is `@main`: the app, or the agent command when started as `openboard`.
