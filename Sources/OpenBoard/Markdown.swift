@@ -47,6 +47,7 @@ struct MarkdownEditor: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.documentView = view
         scroll.drawsBackground = false
+        scroll.contentView.clipsToBounds = true
         scroll.hasVerticalScroller = false
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
@@ -122,6 +123,7 @@ struct MarkdownEditor: NSViewRepresentable {
             }
             view.typingAttributes = MarkdownStyler.baseAttributes
             view.needsDisplay = true
+            view.enclosingScrollView?.invalidateIntrinsicContentSize()
         }
 
         // Hides the Markdown characters marked by the styler, and draws a bullet or a box in place

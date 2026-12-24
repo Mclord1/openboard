@@ -185,10 +185,22 @@ enum SnapshotRunner {
     /// show formatted. Logs a `MARKDOWN` line and saves `notes-editing-light/dark.png`.
     private static func captureLivePreview(model: AppModel, window: NSWindow, output: URL) async {
         guard let project = model.projects.first,
-              let task = model.tasks(forProject: project.id).first(where: { $0.notes.contains("Pick a photo") })
+              let task = model.tasks(forProject: project.id).first(where: { $0.notes.contains("Pick a photo") }),
+              let shortTask = model.tasks(forProject: project.id).first(where: { $0.id != task.id && $0.notes.isEmpty })
         else { return }
+        var longTask = task
+        longTask.notes += String(repeating: "\n\n**More details:** A long note should wrap within the task panel.", count: 16)
+        model.createLabel(named: "A long label that must fit inside the task panel", color: "blue", in: project)
+        let labelIDs = model.labels(forProject: project.id).map(\.id)
+        guard model.attempt({ try model.store.setTaskLabels(taskId: task.id, labelIds: labelIDs) }) != nil else {
+            log("MARKDOWN could not set test labels")
+            return
+        }
+        model.save(longTask)
         model.destination = .project(project.id)
         model.projectTab = .workItems
+        model.selectedTaskID = shortTask.id
+        try? await Task.sleep(for: .milliseconds(400))
         model.selectedTaskID = task.id
         try? await Task.sleep(for: .milliseconds(900))
         func editors(in view: NSView) -> [MarkdownTextView] {
@@ -196,7 +208,7 @@ enum SnapshotRunner {
         }
         // The panel's notes: the editor holding the task's notes.
         guard let content = window.contentView,
-              let notes = editors(in: content).first(where: { $0.string == task.notes }) ?? editors(in: content).first
+              let notes = editors(in: content).first(where: { $0.string == longTask.notes })
         else {
             log("MARKDOWN no notes editor")
             return
@@ -220,8 +232,23 @@ enum SnapshotRunner {
             try? await Task.sleep(for: .milliseconds(500))
             capture(window, to: output.appending(path: "notes-editing-\(mode).png"))
         }
+        if let scroll = notes.enclosingScrollView, let container = notes.textContainer,
+           let layout = notes.layoutManager {
+            let fits = scroll.contentSize.height >= layout.usedRect(for: container).height
+            log("MARKDOWN long notes fit editor \(fits), width \(Int(scroll.contentSize.width))")
+        }
+        let windowSize = window.contentLayoutRect.size
+        window.setContentSize(NSSize(width: 1100, height: windowSize.height))
+        try? await Task.sleep(for: .milliseconds(400))
+        if let scroll = notes.enclosingScrollView {
+            log("MARKDOWN narrow window editor width \(Int(scroll.contentSize.width))")
+        }
+        window.setContentSize(windowSize)
         NSApp.appearance = NSAppearance(named: .aqua)
         window.makeFirstResponder(nil)
+        model.selectedTaskID = shortTask.id
+        try? await Task.sleep(for: .milliseconds(400))
+        log("MARKDOWN switched back to short notes \(notes.string == shortTask.notes)")
         model.selectedTaskID = nil
         try? await Task.sleep(for: .milliseconds(400))
     }

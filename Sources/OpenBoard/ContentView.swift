@@ -15,6 +15,7 @@ struct ContentView: View {
     @ViewState private var isFullScreen = false
     @ViewState private var isPeeking = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var taskPanelWidth = TaskPanel.minimumWidth
 
     private var inset: CGFloat {
         guard showsFrame, !(isFullScreen && inFullScreen == .hide) else { return 0 }
@@ -43,7 +44,7 @@ struct ContentView: View {
                 }
                 PageCard(model: model, inset: inset, cornerRadius: cornerRadius)
                 if model.showsInspector, let task = model.selectedTask {
-                    TaskPanel(model: model, task: task)
+                    TaskPanel(model: model, task: task, width: taskPanelWidth)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -64,6 +65,11 @@ struct ContentView: View {
                         .onHover { if $0 { isPeeking = true } }
                 }
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            max(TaskPanel.minimumWidth, geometry.size.width / 4)
+        } action: {
+            taskPanelWidth = $0
         }
         .animation(.snappy(duration: 0.22), value: isPeeking)
         // The sidebar and header slide away over 0.25 seconds. With Reduce Motion they cross-fade in 0.15.
