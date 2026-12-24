@@ -3169,7 +3169,7 @@ extension BoardCanvas {
     /// A plain card's underline: its stroke, width and right end in the card, for test runs.
     func underline(of id: String) -> (color: CGColor?, width: Double, end: Double)? {
         guard let line = records[id]?.underline, !line.isHidden, let path = line.path else { return nil }
-        return (line.strokeColor, line.lineWidth, path.boundingBox.maxX)
+        return (line.strokeColor, Double(line.lineWidth), Double(path.boundingBox.maxX))
     }
 
     /// The selection outlines' colours and the agent rings' colours, for test runs.
