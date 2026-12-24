@@ -6,6 +6,7 @@ import SwiftUI
 struct TaskPanel: View {
     let model: AppModel
     let task: TaskItem
+    let width: CGFloat
     @ViewState private var tab = Tab.details
     @AppStorage(SettingKey.themeTint) private var tint: ThemeTint = .window
     @Environment(\.colorScheme) private var systemScheme
@@ -15,7 +16,7 @@ struct TaskPanel: View {
         case history = "History"
     }
 
-    static let width: CGFloat = 330
+    nonisolated static let minimumWidth: CGFloat = 330
 
     var body: some View {
         VStack(spacing: 10) {
@@ -57,8 +58,9 @@ struct TaskPanel: View {
                 TaskHistoryView(model: model, task: task)
             }
         }
-        .frame(width: Self.width)
+        .frame(width: width)
         .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
         .environment(\.colorScheme, model.spaceScheme(tint: tint) ?? systemScheme)
         .onExitCommand { model.selectedTaskID = nil }
     }
@@ -145,7 +147,7 @@ struct TaskDetailView: View {
                                 Text(draft.priority.title)
                             }
                         }
-                        PropertyRow("Labels", symbol: "tag") { labelEditor }
+                        PropertyRow("Labels", symbol: "tag", wrapsControl: true) { labelEditor }
                         PropertyRow("Due date", symbol: "calendar") {
                             GlassDatePicker(day: $draft.dueDate)
                         }
@@ -164,17 +166,18 @@ struct TaskDetailView: View {
                 GlassGroup {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Notes")
+                            Text("Description")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             if draft.notes != task.notes { SaveTextButton(action: saveText) }
                         }
                         .frame(minHeight: 24)
                         // Live Preview: the line being edited shows its Markdown, the rest shows formatted.
-                        MarkdownEditor(text: $draft.notes, placeholder: "Add notes…") { isFocused in
+                        MarkdownEditor(text: $draft.notes, placeholder: "Add a description…") { isFocused in
                             if !isFocused { saveText() }
                         }
                         .frame(minHeight: 150)
+                        .clipped()
                     }
                     .padding(12)
                 }
@@ -278,7 +281,7 @@ struct TaskDetailView: View {
             if selected.isEmpty {
                 Text("None").foregroundStyle(.secondary)
             } else {
-                FlowLayout(spacing: 4) {
+                FlowLayout(spacing: 4, constrainsItemWidth: true) {
                     ForEach(selected, id: \.id) { LabelChip(label: $0) }
                 }
             }
@@ -483,10 +486,16 @@ private struct PropertyRow<Control: View>: View {
     var isLast = false
     @ViewBuilder let control: () -> Control
 
-    init(_ title: String, symbol: String, isLast: Bool = false, @ViewBuilder control: @escaping () -> Control) {
+    private let wrapsControl: Bool
+
+    init(
+        _ title: String, symbol: String, isLast: Bool = false, wrapsControl: Bool = false,
+        @ViewBuilder control: @escaping () -> Control
+    ) {
         self.title = title
         self.symbol = symbol
         self.isLast = isLast
+        self.wrapsControl = wrapsControl
         self.control = control
     }
 
@@ -500,7 +509,7 @@ private struct PropertyRow<Control: View>: View {
             control()
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .fixedSize()
+                .fixedSize(horizontal: !wrapsControl, vertical: !wrapsControl)
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 38)
