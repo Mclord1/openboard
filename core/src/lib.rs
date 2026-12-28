@@ -6,9 +6,11 @@ mod db;
 mod error;
 mod model;
 pub mod previous;
+mod replica;
 mod search;
 mod setup;
 mod store;
+pub mod sync;
 mod transfer;
 mod whiteboard;
 

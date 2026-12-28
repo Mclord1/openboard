@@ -46,6 +46,23 @@ pub(crate) fn prepare(conn: &Connection) -> Result<(), CoreError> {
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512;",
     )?;
     let applied: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if [crate::replica::PREVIOUS_PILOT_SCHEMA_VERSION, crate::replica::STRUCTURAL_PILOT_SCHEMA_VERSION]
+        .contains(&applied)
+    {
+        let transaction = conn.unchecked_transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS replica_structure_base (scope TEXT PRIMARY KEY, delta TEXT NOT NULL);",
+        )?;
+        transaction.pragma_update(None, "user_version", crate::replica::PILOT_SCHEMA_VERSION)?;
+        crate::replica::state(&transaction)?
+            .ok_or_else(|| CoreError::invalid("The sync pilot marker has no dataset."))?;
+        transaction.commit()?;
+        return Ok(());
+    }
+    if applied == crate::replica::PILOT_SCHEMA_VERSION {
+        crate::replica::state(conn)?.ok_or_else(|| CoreError::invalid("The sync pilot marker has no dataset."))?;
+        return Ok(());
+    }
     let applied = usize::try_from(applied).unwrap_or(usize::MAX);
     if applied > MIGRATIONS.len() {
         return Err(CoreError::Storage {
@@ -671,6 +688,10 @@ pub(crate) fn key_is_taken(conn: &Connection, key: &str, project_id: &str) -> Re
 }
 
 /// Hands out the project's next task number and advances the counter.
+pub(crate) fn project_next_number(conn: &Connection, project_id: &str) -> Result<i64, CoreError> {
+    Ok(conn.query_row("SELECT next_number FROM project WHERE id=?1", [project_id], |row| row.get(0))?)
+}
+
 pub(crate) fn take_task_number(conn: &Connection, project_id: &str) -> Result<i64, CoreError> {
     let number: i64 =
         conn.query_row("SELECT next_number FROM project WHERE id = ?1", [project_id], |row| row.get(0))?;
@@ -892,4 +913,9 @@ pub(crate) fn create_version_one_schema(conn: &Connection) -> Result<(), CoreErr
     create_projects_and_tasks(conn)?;
     conn.pragma_update(None, "user_version", 1)?;
     Ok(())
+}
+
+pub(crate) fn project_counters(connection: &Connection) -> Result<std::collections::BTreeMap<String, i64>, CoreError> {
+    let mut query = connection.prepare("SELECT id, next_number FROM project")?;
+    Ok(query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
 }

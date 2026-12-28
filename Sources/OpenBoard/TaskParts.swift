@@ -182,7 +182,7 @@ struct TaskMenu: View {
         Divider()
         Button("Copy ID") {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(model.identifier(of: task), forType: .string)
+            NSPasteboard.general.setString(model.taskReference(of: task), forType: .string)
         }
         Divider()
         Button("Archive") { model.archiveTask(task) }

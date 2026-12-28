@@ -70,6 +70,7 @@ struct TaskDetailView: View {
     let model: AppModel
     let task: TaskItem
     @ViewState private var draft: TaskItem
+    @ViewState private var textBase: TaskItem
     /// Title and notes save when you pause, press Return, click ✓, or leave the field, not per key.
     @ViewState private var pendingTextSave: Task<Void, Never>?
     /// How long typing must pause before the title or notes save on their own.
@@ -79,6 +80,7 @@ struct TaskDetailView: View {
         self.model = model
         self.task = task
         _draft = State(initialValue: task)
+        _textBase = State(initialValue: task)
     }
 
     private var lanes: [Lane] {
@@ -118,6 +120,20 @@ struct TaskDetailView: View {
                     .padding(12)
                 }
 
+                #if TEST_TOOLS
+                if let conflict = model.syncPilot?.conflicts.first(where: { $0.taskId == task.id }) {
+                    GlassGroup {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Task changed on two devices").font(.headline)
+                            Text("Your edit is saved on this Mac.").foregroundStyle(.secondary)
+                            Button("Review Conflict") { model.syncConflict = conflict }
+                                .glassButton(prominent: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                    }
+                }
+                #endif
                 GlassGroup {
                     VStack(spacing: 0) {
                         PropertyRow("Status", symbol: "circle.dashed") {
@@ -219,12 +235,13 @@ struct TaskDetailView: View {
                 if let window = NSApp.keyWindow, (window.firstResponder as? NSTextView)?.isFieldEditor == true {
                     window.makeFirstResponder(nil)
                 }
+                textBase = new
                 draft = new
                 return
             }
             var next = new
-            if draft.title != old.title { next.title = draft.title }
-            if draft.notes != old.notes { next.notes = draft.notes }
+            if draft.title != old.title { next.title = draft.title } else { textBase.title = new.title }
+            if draft.notes != old.notes { next.notes = draft.notes } else { textBase.notes = new.notes }
             if next != draft { draft = next }
         }
     }
@@ -239,14 +256,20 @@ struct TaskDetailView: View {
         pendingTextSave = Task {
             try? await Task.sleep(for: Self.typingPause)
             guard !Task.isCancelled else { return }
-            model.save(draft)
+            commitDraft()
         }
     }
 
     private func saveText() {
         pendingTextSave?.cancel()
         pendingTextSave = nil
-        model.save(draft)
+        commitDraft()
+    }
+
+    private func commitDraft() {
+        if let saved = model.save(draft, textBase: textBase) {
+            textBase = saved
+        }
     }
 
     private var breadcrumb: some View {
@@ -263,7 +286,7 @@ struct TaskDetailView: View {
             Spacer()
             Button {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(model.identifier(of: task), forType: .string)
+                NSPasteboard.general.setString(model.taskReference(of: task), forType: .string)
             } label: {
                 Image(systemName: "doc.on.doc")
             }

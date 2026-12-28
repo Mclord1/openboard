@@ -17,7 +17,22 @@ path = "src/bin/openboard.rs"
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
+[[bin]]
+name = "openboard-sync"
+path = "src/bin/openboard-sync/main.rs"
+required-features = ["sync-server"]
+
+[features]
+sync-server = ["dep:axum", "dep:base64", "dep:jsonwebtoken", "dep:reqwest", "dep:sha2", "dep:tokio"]
+
 [dependencies]
+axum = { version = "0.8", optional = true }
+base64 = { version = "0.22", optional = true }
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"], optional = true }
+
 # macOS ships SQLite (3.43 or later on macOS 15), so the app links the system library instead of
 # compiling its own copy, about 1 MB less. Elsewhere (CI on Linux) SQLite is built in.
 rusqlite = "0.43"
@@ -25,7 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 uniffi = { version = "0.32", features = ["cli"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }

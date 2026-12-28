@@ -374,6 +374,11 @@ impl Context {
             "module": task.module_id.as_ref()
                 .and_then(|id| self.modules.iter().find(|module| &module.id == id).map(|module| module.name.clone())),
         });
+        if task.number == 0 {
+            value["id"] = json!(format!("task:{}", task.id));
+            value["display_id"] = Value::Null;
+            value["sync_state"] = json!("pending");
+        }
         if task.archived_at.is_some() {
             value["archived"] = json!(true);
         }
@@ -467,9 +472,15 @@ fn project_by_key(store: &ProjectStore, key: &str) -> Result<Project, CoreError>
 /// `WEB-12` → the project's context and the task.
 fn find_task(store: &ProjectStore, id: &str) -> Result<(Context, TaskItem), CoreError> {
     let id = id.trim();
+    if let Some(uuid) = id.strip_prefix("task:") {
+        let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| CoreError::invalid("Invalid task reference."))?;
+        let task = crate::db::task(&store.connection(), &uuid.to_string())?;
+        let project = crate::db::project(&store.connection(), &task.project_id)?;
+        return Ok((Context::load(store, project)?, task));
+    }
     let (key, number) = id
         .rsplit_once('-')
-        .and_then(|(key, number)| number.parse::<i64>().ok().map(|number| (key, number)))
+        .and_then(|(key, number)| number.parse::<i64>().ok().filter(|number| *number > 0).map(|number| (key, number)))
         .ok_or_else(|| CoreError::invalid(format!("'{id}' is not a task id. Ids look like WEB-12.")))?;
     let context = Context::load(store, project_by_key(store, key)?)?;
     let task = store
@@ -587,6 +598,23 @@ fn create_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
         crate::model::validate_date(due)?;
     }
 
+    if store.is_sync_pilot()? {
+        let fields = crate::sync::TaskFields {
+            title: args.required("title")?,
+            notes: args.text("notes").unwrap_or_default(),
+            kind: kind.unwrap_or(TaskKind::Task),
+            priority: priority.unwrap_or(Priority::NoPriority),
+            due_date: due,
+        };
+        let labels = labels.unwrap_or_default();
+        let task = if labels.is_empty() && module.is_none() {
+            store.sync_pilot_create_task(lane.id, args.flag("top"), fields)?
+        } else {
+            store.create_configured_task(lane.id, args.flag("top"), fields, module, labels)?
+        };
+        return Ok(context.task_json(&task, true));
+    }
+
     let created = store.create_task(lane.id.clone(), args.required("title")?, args.flag("top"))?;
     let task = TaskItem {
         notes: args.text("notes").unwrap_or_default(),
@@ -641,13 +669,21 @@ fn update_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let lane =
         args.text("status").filter(|s| !s.is_empty()).map(|status| context.lane(&status).cloned()).transpose()?;
 
-    if task != saved {
-        task = store.update_task(task)?;
-    }
     let mut sorted_old = saved.label_ids.clone();
     sorted_old.sort();
     let mut sorted_new = labels.clone();
     sorted_new.sort();
+    if store.is_sync_pilot()?
+        && (sorted_old != sorted_new
+            || task.module_id != saved.module_id
+            || (task != saved && lane.as_ref().is_some_and(|lane| lane.id != saved.lane_id)))
+    {
+        let task = store.edit_configured_task(task, labels, lane.map(|lane| lane.id))?;
+        return Ok(context.task_json(&task, true));
+    }
+    if task != saved {
+        task = store.update_task(task)?;
+    }
     if sorted_old != sorted_new {
         task = store.set_task_labels(task.id.clone(), labels)?;
     }
