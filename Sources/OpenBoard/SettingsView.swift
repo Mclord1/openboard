@@ -297,6 +297,11 @@ private struct DataSettings: View {
     var body: some View {
         Form {
             if let model {
+                #if TEST_TOOLS
+                if let pilot = model.syncPilot {
+                    SyncSignInSettings(signIn: pilot) { model.reload(fromOutside: true) }
+                }
+                #endif
                 Section {
                     LabeledContent("Data file") {
                         Text(model.storePath)

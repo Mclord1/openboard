@@ -428,7 +428,9 @@ impl ProjectStore {
     pub fn add_board_items(&self, project_id: String, items: Vec<NewBoardItem>) -> Result<Vec<BoardItem>, CoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sync = crate::replica::begin_board(&transaction, [&project_id])?;
         let added = add_items(&transaction, &project_id, items)?;
+        crate::replica::finish_board(&transaction, sync)?;
         transaction.commit()?;
         Ok(added)
     }
@@ -438,10 +440,12 @@ impl ProjectStore {
     pub fn update_board_items(&self, changes: Vec<BoardItemChange>) -> Result<Vec<BoardItem>, CoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sync = crate::replica::begin_board_items(&transaction, changes.iter().map(|change| &change.id))?;
         let mut saved = Vec::with_capacity(changes.len());
         for change in changes {
             saved.push(update_item(&transaction, change)?);
         }
+        crate::replica::finish_board(&transaction, sync)?;
         transaction.commit()?;
         Ok(saved)
     }
@@ -455,6 +459,7 @@ impl ProjectStore {
         if item.version != version {
             return Err(CoreError::Conflict { id, version: item.version });
         }
+        let sync = crate::replica::begin_board(&transaction, [&item.project_id])?;
         let mut stack: Vec<String> = items_on_board(&transaction, &item.project_id)?
             .into_iter()
             .filter(|other| is_section(other.kind) == is_section(item.kind) && other.id != item.id)
@@ -468,6 +473,7 @@ impl ProjectStore {
         drop(statement);
         transaction.execute("UPDATE board_item SET version = version + 1 WHERE id = ?1", [&item.id])?;
         let board = items_on_board(&transaction, &item.project_id)?;
+        crate::replica::finish_board(&transaction, sync)?;
         transaction.commit()?;
         Ok(board)
     }
@@ -477,7 +483,9 @@ impl ProjectStore {
     pub fn remove_board_items(&self, ids: Vec<String>) -> Result<Vec<String>, CoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sync = crate::replica::begin_board_items(&transaction, ids.iter())?;
         let removed = remove_items(&transaction, &ids)?;
+        crate::replica::finish_board(&transaction, sync)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -800,6 +808,24 @@ pub(crate) fn check_file(items: &[BoardItem]) -> Result<(), CoreError> {
         if *points > MAX_BOARD_PEN_POINTS {
             return Err(broken(&item.id, TOO_MANY_PEN_POINTS));
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_synced_board(conn: &Connection, project_id: &str, items: &[BoardItem]) -> Result<(), CoreError> {
+    check_file(items)?;
+    for item in items {
+        if item.project_id != project_id
+            || uuid::Uuid::parse_str(&item.id).is_err()
+            || board_item(conn, &item.id).is_ok_and(|old| old.project_id != project_id)
+        {
+            return Err(CoreError::invalid("This whiteboard action contains an item outside its project."));
+        }
+    }
+    conn.execute("DELETE FROM board_item WHERE project_id=?1", [project_id])?;
+    let (_, dropped) = import_items(conn, items)?;
+    if dropped != 0 {
+        return Err(CoreError::invalid("The whiteboard action contains invalid links."));
     }
     Ok(())
 }

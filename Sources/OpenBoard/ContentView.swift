@@ -105,6 +105,16 @@ struct ContentView: View {
         )) { edited in
             ProjectSettingsView(model: model, project: edited.project)
         }
+        #if TEST_TOOLS
+        .sheet(item: $model.syncConflict) { conflict in
+            if let pilot = model.syncPilot {
+                SyncConflictReview(conflict: conflict, pilot: pilot) {
+                    model.syncConflict = nil
+                    model.reload(fromOutside: true)
+                }
+            }
+        }
+        #endif
         .modifier(PlanningEditors(model: model))
         .modifier(ProjectPrompts(model: model))
         .modifier(LanePrompts(model: model))

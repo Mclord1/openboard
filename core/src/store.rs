@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::db;
 use crate::error::CoreError;
@@ -53,7 +53,9 @@ impl ProjectStore {
         let name = required_text(&draft.name, "Project name")?;
         let theme_colors = normalized_theme_colors(&draft.theme_colors)?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = crate::replica::state(&transaction)?;
+        crate::replica::allow_write(&transaction, state.as_ref())?;
         let id = db::new_id();
         let key = if draft.key.trim().is_empty() {
             db::unique_key(&transaction, &suggested_key(&name), &id)?
@@ -88,6 +90,10 @@ impl ProjectStore {
         };
         db::upsert_project(&transaction, &project)?;
         db::insert_default_lanes(&transaction, &project.id)?;
+        if let Some(state) = state {
+            let lanes = db::lanes(&transaction, &project.id)?;
+            crate::replica::record_project(&transaction, state, None, project.clone(), lanes)?;
+        }
         transaction.commit()?;
         Ok(project)
     }
@@ -99,36 +105,22 @@ impl ProjectStore {
 
     pub fn rename_project(&self, id: String, name: String) -> Result<Project, CoreError> {
         let name = required_text(&name, "Project name")?;
-        let connection = self.connection();
-        let project = Project { name, ..db::project(&connection, &id)? };
-        db::upsert_project(&connection, &project)?;
+        let mut connection = self.connection();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = db::project(&tx, &id)?;
+        let project = Project { name, ..saved.clone() };
+        crate::replica::save_project(&tx, saved, &project)?;
+        tx.commit()?;
         Ok(project)
     }
 
     /// Saves name, notes, key, icon, color, and theme. The key must be unique; existing task ids
     /// follow it. Theme intensity and grain are clamped to 0...100.
     pub fn update_project(&self, project: Project) -> Result<Project, CoreError> {
-        let name = required_text(&project.name, "Project name")?;
-        let key = normalized_key(&project.key)?;
-        let connection = self.connection();
-        let saved = db::project(&connection, &project.id)?;
-        if db::key_is_taken(&connection, &key, &project.id)? {
-            return Err(CoreError::invalid(format!("Another project already uses the key {key}.")));
-        }
-        let updated = Project {
-            name,
-            key,
-            notes: project.notes,
-            // An empty icon is no icon: the app shows a dot, like Arc's spaces without one.
-            icon: project.icon.trim().to_string(),
-            color: if project.color.trim().is_empty() { saved.color.clone() } else { project.color },
-            theme_colors: normalized_theme_colors(&project.theme_colors)?,
-            theme_mode: project.theme_mode,
-            theme_intensity: project.theme_intensity.clamp(0, 100),
-            theme_grain: project.theme_grain.clamp(0, 100),
-            ..saved
-        };
-        db::upsert_project(&connection, &updated)?;
+        let mut connection = self.connection();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = update_project_in(&tx, project)?;
+        tx.commit()?;
         Ok(updated)
     }
 
@@ -136,18 +128,20 @@ impl ProjectStore {
     /// their place after them.
     pub fn move_project(&self, id: String, index: u32) -> Result<Vec<Project>, CoreError> {
         let mut connection = self.connection();
-        let project = db::project(&connection, &id)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let project = db::project(&transaction, &id)?;
         if project.archived {
             return Err(CoreError::invalid("Archived projects are not in the sidebar."));
         }
+        let all = db::projects(&transaction, true)?;
+        let original = all.iter().map(|project| project.id.clone()).collect();
         let (archived, mut active): (Vec<Project>, Vec<Project>) =
-            db::projects(&connection, true)?.into_iter().partition(|project| project.archived);
+            all.into_iter().partition(|project| project.archived);
         active.retain(|other| other.id != id);
         active.insert((index as usize).min(active.len()), project);
         let order: Vec<String> = active.into_iter().chain(archived).map(|project| project.id).collect();
 
-        let transaction = connection.transaction()?;
-        db::set_project_order(&transaction, &order)?;
+        crate::replica::reorder_projects(&transaction, original, order)?;
         let projects = db::projects(&transaction, false)?;
         transaction.commit()?;
         Ok(projects)
@@ -158,79 +152,68 @@ impl ProjectStore {
     }
 
     pub fn create_label(&self, project_id: String, name: String, color: String) -> Result<TaskLabel, CoreError> {
-        let name = required_text(&name, "Label name")?;
-        let connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let label = TaskLabel {
-            id: db::new_id(),
-            sort_order: db::next_label_order(&connection, &project_id)?,
-            project_id,
-            name,
-            color,
-        };
-        db::upsert_label(&connection, &label)?;
-        Ok(label)
+        self.edit_workspace(|connection| {
+            let name = required_text(&name, "Label name")?;
+            if !db::project_exists(connection, &project_id)? {
+                return Err(CoreError::not_found(&project_id));
+            }
+            let label = TaskLabel {
+                id: db::new_id(),
+                sort_order: db::next_label_order(connection, &project_id)?,
+                project_id,
+                name,
+                color,
+            };
+            db::upsert_label(connection, &label)?;
+            Ok(label)
+        })
     }
 
     /// Saves a label's name and color.
     pub fn update_label(&self, label: TaskLabel) -> Result<TaskLabel, CoreError> {
-        let name = required_text(&label.name, "Label name")?;
-        let connection = self.connection();
-        let updated = TaskLabel { name, color: label.color, ..db::label(&connection, &label.id)? };
-        db::upsert_label(&connection, &updated)?;
-        Ok(updated)
+        self.edit_workspace(|connection| {
+            let name = required_text(&label.name, "Label name")?;
+            let updated = TaskLabel { name, color: label.color, ..db::label(connection, &label.id)? };
+            db::upsert_label(connection, &updated)?;
+            Ok(updated)
+        })
     }
 
     pub fn delete_label(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM label WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.edit_workspace(|connection| {
+            let deleted = connection.execute("DELETE FROM label WHERE id = ?1", [&id])?;
+            if deleted == 0 {
+                return Err(CoreError::not_found(&id));
+            }
+            Ok(())
+        })
     }
 
     /// Replaces the task's labels. Every label must belong to the task's project.
     pub fn set_task_labels(&self, task_id: String, label_ids: Vec<String>) -> Result<TaskItem, CoreError> {
-        let mut connection = self.connection();
-        let task = db::task(&connection, &task_id)?;
-        for label_id in &label_ids {
-            if db::label(&connection, label_id)?.project_id != task.project_id {
-                return Err(CoreError::invalid("A task can only use labels from its own project."));
-            }
-        }
-        let transaction = connection.transaction()?;
-        db::set_task_labels(&transaction, &task_id, &label_ids)?;
-        let updated = db::task(&transaction, &task_id)?;
-        let names = |ids: &[String]| -> Result<String, CoreError> {
-            let mut names = ids
-                .iter()
-                .map(|id| db::label(&transaction, id).map(|label| label.name))
-                .collect::<Result<Vec<_>, _>>()?;
-            names.sort();
-            Ok(names.join(", "))
-        };
-        let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
-        if before != after {
-            record(&transaction, &task_id, "labels", &before, &after)?;
-        }
-        transaction.commit()?;
-        Ok(updated)
+        self.edit_workspace(|connection| set_task_labels_in(connection, &task_id, &label_ids))
     }
 
     pub fn set_project_archived(&self, id: String, archived: bool) -> Result<Project, CoreError> {
-        let connection = self.connection();
-        let project = Project { archived, ..db::project(&connection, &id)? };
-        db::upsert_project(&connection, &project)?;
+        let mut connection = self.connection();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = db::project(&tx, &id)?;
+        let project = Project { archived, ..saved.clone() };
+        crate::replica::save_project(&tx, saved, &project)?;
+        tx.commit()?;
         Ok(project)
     }
 
+    /// Deletes a local project or queues a checked delete in a linked store.
     pub fn delete_project(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM project WHERE id = ?1", [&id])?;
-        if deleted == 0 {
+        let mut connection = self.connection();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(state) = crate::replica::state(&tx)? {
+            crate::replica::delete_project(&tx, state, &id)?;
+        } else if tx.execute("DELETE FROM project WHERE id = ?1", [&id])? == 0 {
             return Err(CoreError::not_found(&id));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -241,93 +224,90 @@ impl ProjectStore {
 
     /// Adds a board lane. Lanes that are not Done go in front of the first Done lane.
     pub fn create_lane(&self, project_id: String, name: String, status: TaskStatus) -> Result<Lane, CoreError> {
-        let name = required_text(&name, "Lane name")?;
-        if status == TaskStatus::Backlog {
-            return Err(CoreError::invalid("A project has a single backlog."));
-        }
-        let mut connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let lanes = db::lanes(&connection, &project_id)?;
-        let position = default_lane_index(&lanes, status);
-        let mut order: Vec<String> = lanes.into_iter().map(|lane| lane.id).collect();
-        let lane = Lane { id: db::new_id(), project_id, name, status, sort_order: 0 };
-        order.insert(position, lane.id.clone());
+        self.edit_workspace(|connection| {
+            let name = required_text(&name, "Lane name")?;
+            if status == TaskStatus::Backlog {
+                return Err(CoreError::invalid("A project has a single backlog."));
+            }
+            if !db::project_exists(connection, &project_id)? {
+                return Err(CoreError::not_found(&project_id));
+            }
+            let lanes = db::lanes(connection, &project_id)?;
+            let position = default_lane_index(&lanes, status);
+            let mut order: Vec<String> = lanes.into_iter().map(|lane| lane.id).collect();
+            let lane = Lane { id: db::new_id(), project_id, name, status, sort_order: 0 };
+            order.insert(position, lane.id.clone());
 
-        let transaction = connection.transaction()?;
-        db::upsert_lane(&transaction, &lane)?;
-        db::set_lane_order(&transaction, &order)?;
-        let created = db::lane(&transaction, &lane.id)?;
-        transaction.commit()?;
-        Ok(created)
+            db::upsert_lane(connection, &lane)?;
+            db::set_lane_order(connection, &order)?;
+            let created = db::lane(connection, &lane.id)?;
+            Ok(created)
+        })
     }
 
     pub fn rename_lane(&self, id: String, name: String) -> Result<Lane, CoreError> {
-        let name = required_text(&name, "Lane name")?;
-        let connection = self.connection();
-        let lane = Lane { name, ..db::lane(&connection, &id)? };
-        db::upsert_lane(&connection, &lane)?;
-        Ok(lane)
+        self.edit_workspace(|connection| {
+            let name = required_text(&name, "Lane name")?;
+            let lane = Lane { name, ..db::lane(connection, &id)? };
+            db::upsert_lane(connection, &lane)?;
+            Ok(lane)
+        })
     }
 
     /// Changes what a lane means (To Do, In Progress, Done) and updates every task in it.
     pub fn set_lane_status(&self, id: String, status: TaskStatus) -> Result<Lane, CoreError> {
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &id)?;
-        let transaction = connection.transaction()?;
-        let lane = set_lane_status(&transaction, lane, status)?;
-        transaction.commit()?;
-        Ok(lane)
+        self.edit_workspace(|connection| {
+            let lane = db::lane(connection, &id)?;
+            let lane = set_lane_status(connection, lane, status)?;
+            Ok(lane)
+        })
     }
 
     /// Moves a board lane to `index` among the board lanes (the backlog is not counted).
     pub fn move_lane(&self, id: String, index: u32) -> Result<Vec<Lane>, CoreError> {
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &id)?;
-        if lane.status == TaskStatus::Backlog {
-            return Err(CoreError::invalid("The backlog is not on the board."));
-        }
-        let lanes = db::lanes(&connection, &lane.project_id)?;
-        let (backlog, board): (Vec<Lane>, Vec<Lane>) =
-            lanes.into_iter().partition(|lane| lane.status == TaskStatus::Backlog);
-        let mut board: Vec<String> = board.into_iter().map(|lane| lane.id).filter(|other| *other != id).collect();
-        board.insert((index as usize).min(board.len()), id);
-        let order: Vec<String> = backlog.into_iter().map(|lane| lane.id).chain(board).collect();
+        self.edit_workspace(|connection| {
+            let lane = db::lane(connection, &id)?;
+            if lane.status == TaskStatus::Backlog {
+                return Err(CoreError::invalid("The backlog is not on the board."));
+            }
+            let lanes = db::lanes(connection, &lane.project_id)?;
+            let (backlog, board): (Vec<Lane>, Vec<Lane>) =
+                lanes.into_iter().partition(|lane| lane.status == TaskStatus::Backlog);
+            let mut board: Vec<String> = board.into_iter().map(|lane| lane.id).filter(|other| *other != id).collect();
+            board.insert((index as usize).min(board.len()), id);
+            let order: Vec<String> = backlog.into_iter().map(|lane| lane.id).chain(board).collect();
 
-        let transaction = connection.transaction()?;
-        db::set_lane_order(&transaction, &order)?;
-        let lanes = db::lanes(&transaction, &lane.project_id)?;
-        transaction.commit()?;
-        Ok(lanes)
+            db::set_lane_order(connection, &order)?;
+            let lanes = db::lanes(connection, &lane.project_id)?;
+            Ok(lanes)
+        })
     }
 
     /// Deletes a board lane after moving its tasks to the end of `move_tasks_to`.
     pub fn delete_lane(&self, id: String, move_tasks_to: String) -> Result<(), CoreError> {
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &id)?;
-        if lane.status == TaskStatus::Backlog {
-            return Err(CoreError::invalid("The backlog can't be deleted."));
-        }
-        let target = db::lane(&connection, &move_tasks_to)?;
-        if target.id == lane.id || target.project_id != lane.project_id {
-            return Err(CoreError::invalid("Choose another lane in the same project for its tasks."));
-        }
-        let moving = db::task_ids_in_lane(&connection, &lane.id)?;
-        let order: Vec<String> =
-            db::task_ids_in_lane(&connection, &target.id)?.into_iter().chain(moving.clone()).collect();
+        self.edit_workspace(|connection| {
+            let lane = db::lane(connection, &id)?;
+            if lane.status == TaskStatus::Backlog {
+                return Err(CoreError::invalid("The backlog can't be deleted."));
+            }
+            let target = db::lane(connection, &move_tasks_to)?;
+            if target.id == lane.id || target.project_id != lane.project_id {
+                return Err(CoreError::invalid("Choose another lane in the same project for its tasks."));
+            }
+            let moving = db::task_ids_in_lane(connection, &lane.id)?;
+            let order: Vec<String> =
+                db::task_ids_in_lane(connection, &target.id)?.into_iter().chain(moving.clone()).collect();
 
-        let transaction = connection.transaction()?;
-        for task_id in &moving {
-            let task = db::task(&transaction, task_id)?;
-            let moved = TaskItem { lane_id: target.id.clone(), ..task }.with_status(target.status);
-            db::upsert_task(&transaction, &moved)?;
-            record(&transaction, task_id, "status", &lane.name, &target.name)?;
-        }
-        db::set_task_order(&transaction, &order)?;
-        transaction.execute("DELETE FROM lane WHERE id = ?1", [&lane.id])?;
-        transaction.commit()?;
-        Ok(())
+            for task_id in &moving {
+                let task = db::task(connection, task_id)?;
+                let moved = TaskItem { lane_id: target.id.clone(), ..task }.with_status(target.status);
+                db::upsert_task(connection, &moved)?;
+                record(connection, task_id, "status", &lane.name, &target.name)?;
+            }
+            db::set_task_order(connection, &order)?;
+            connection.execute("DELETE FROM lane WHERE id = ?1", [&lane.id])?;
+            Ok(())
+        })
     }
 
     /// Every task in the project, ordered within its lane.
@@ -337,41 +317,12 @@ impl ProjectStore {
 
     /// Adds a task to the top or the bottom of `lane_id` and gives it the project's next number.
     pub fn create_task(&self, lane_id: String, title: String, at_top: bool) -> Result<TaskItem, CoreError> {
-        let title = required_text(&title, "Task title")?;
         let mut connection = self.connection();
-        let lane = db::lane(&connection, &lane_id)?;
-        let mut order = db::task_ids_in_lane(&connection, &lane.id)?;
-
-        let transaction = connection.transaction()?;
-        let task = TaskItem {
-            id: db::new_id(),
-            number: db::take_task_number(&transaction, &lane.project_id)?,
-            project_id: lane.project_id,
-            lane_id: lane.id,
-            title,
-            notes: String::new(),
-            status: TaskStatus::Todo,
-            priority: Priority::NoPriority,
-            due_date: None,
-            sort_order: 0,
-            created_at: db::now_millis(),
-            completed_at: None,
-            label_ids: Vec::new(),
-            kind: TaskKind::Task,
-            cycle_id: None,
-            module_id: None,
-            archived_at: None,
-        }
-        .with_status(lane.status);
-        if at_top {
-            order.insert(0, task.id.clone());
-        } else {
-            order.push(task.id.clone());
-        }
-        db::upsert_task(&transaction, &task)?;
-        db::set_task_order(&transaction, &order)?;
-        record(&transaction, &task.id, "created", "", &lane.name)?;
-        let created = db::task(&transaction, &task.id)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let created = match crate::replica::state(&transaction)? {
+            Some(state) => crate::replica::create_task(&transaction, state, &lane_id, &title, at_top)?,
+            None => create_task_in(&transaction, db::new_id(), &lane_id, &title, at_top)?,
+        };
         transaction.commit()?;
         Ok(created)
     }
@@ -379,35 +330,66 @@ impl ProjectStore {
     /// Saves title, notes, type, priority, due date, cycle, and module. Lanes change through `move_task`,
     /// labels through `set_task_labels`.
     pub fn update_task(&self, task: TaskItem) -> Result<TaskItem, CoreError> {
-        let title = required_text(&task.title, "Task title")?;
-        if let Some(due_date) = &task.due_date {
-            validate_date(due_date)?;
-        }
-        let connection = self.connection();
-        let saved = db::task(&connection, &task.id)?;
-        if let Some(cycle_id) = &task.cycle_id
-            && db::cycle(&connection, cycle_id)?.project_id != saved.project_id
-        {
-            return Err(CoreError::invalid("A task can only join a cycle of its own project."));
-        }
-        if let Some(module_id) = &task.module_id
-            && db::module(&connection, module_id)?.project_id != saved.project_id
-        {
-            return Err(CoreError::invalid("A task can only join a module of its own project."));
-        }
-        let edited = TaskItem {
-            title,
-            notes: task.notes,
-            kind: task.kind,
-            priority: task.priority,
-            due_date: task.due_date,
-            cycle_id: task.cycle_id,
-            module_id: task.module_id,
-            ..saved.clone()
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let edited = match crate::replica::state(&transaction)? {
+            Some(_)
+                if {
+                    let saved = db::task(&transaction, &task.id)?;
+                    saved.cycle_id != task.cycle_id || saved.module_id != task.module_id
+                } =>
+            {
+                crate::replica::workspace_edit(&transaction, |tx| update_task_in(tx, task))?
+            }
+            Some(state) => crate::replica::edit_task(&transaction, state, task)?,
+            None => update_task_in(&transaction, task)?,
         };
-        db::upsert_task(&connection, &edited)?;
-        record_edits(&connection, &saved, &edited)?;
+        transaction.commit()?;
         Ok(edited)
+    }
+
+    pub fn create_configured_task(
+        &self,
+        lane_id: String,
+        at_top: bool,
+        fields: crate::sync::TaskFields,
+        module_id: Option<String>,
+        label_ids: Vec<String>,
+    ) -> Result<TaskItem, CoreError> {
+        self.edit_workspace(|tx| {
+            let lane = db::lane(tx, &lane_id)?;
+            db::sync_next_number(tx, &lane.project_id)?;
+            let task = create_task_in(tx, db::new_id(), &lane_id, &fields.title, at_top)?;
+            let task = update_task_in(
+                tx,
+                TaskItem {
+                    notes: fields.notes,
+                    priority: fields.priority,
+                    kind: fields.kind,
+                    due_date: fields.due_date,
+                    module_id,
+                    ..task
+                },
+            )?;
+            set_task_labels_in(tx, &task.id, &label_ids)
+        })
+    }
+
+    pub fn edit_configured_task(
+        &self,
+        task: TaskItem,
+        label_ids: Vec<String>,
+        lane_id: Option<String>,
+    ) -> Result<TaskItem, CoreError> {
+        self.edit_workspace(|tx| {
+            let task = update_task_in(tx, task)?;
+            let task = set_task_labels_in(tx, &task.id, &label_ids)?;
+            if let Some(lane) = lane_id.filter(|lane| *lane != task.lane_id) {
+                move_task(tx, &task.id, &lane, 0)
+            } else {
+                Ok(task)
+            }
+        })
     }
 
     /// Searches every active project: projects, tasks (up to `limit`), cycles, and modules.
@@ -432,46 +414,50 @@ impl ProjectStore {
         start_date: String,
         end_date: String,
     ) -> Result<Cycle, CoreError> {
-        let name = required_text(&name, "Cycle name")?;
-        validate_cycle_dates(&start_date, &end_date)?;
-        let connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let cycle = Cycle {
-            id: db::new_id(),
-            sort_order: db::next_order(&connection, "cycle", &project_id)?,
-            project_id,
-            name,
-            start_date,
-            end_date,
-        };
-        db::upsert_cycle(&connection, &cycle)?;
-        Ok(cycle)
+        self.edit_workspace(|connection| {
+            let name = required_text(&name, "Cycle name")?;
+            validate_cycle_dates(&start_date, &end_date)?;
+            if !db::project_exists(connection, &project_id)? {
+                return Err(CoreError::not_found(&project_id));
+            }
+            let cycle = Cycle {
+                id: db::new_id(),
+                sort_order: db::next_order(connection, "cycle", &project_id)?,
+                project_id,
+                name,
+                start_date,
+                end_date,
+            };
+            db::upsert_cycle(connection, &cycle)?;
+            Ok(cycle)
+        })
     }
 
     /// Saves a cycle's name and dates.
     pub fn update_cycle(&self, cycle: Cycle) -> Result<Cycle, CoreError> {
-        let name = required_text(&cycle.name, "Cycle name")?;
-        validate_cycle_dates(&cycle.start_date, &cycle.end_date)?;
-        let connection = self.connection();
-        let updated = Cycle {
-            name,
-            start_date: cycle.start_date,
-            end_date: cycle.end_date,
-            ..db::cycle(&connection, &cycle.id)?
-        };
-        db::upsert_cycle(&connection, &updated)?;
-        Ok(updated)
+        self.edit_workspace(|connection| {
+            let name = required_text(&cycle.name, "Cycle name")?;
+            validate_cycle_dates(&cycle.start_date, &cycle.end_date)?;
+            let updated = Cycle {
+                name,
+                start_date: cycle.start_date,
+                end_date: cycle.end_date,
+                ..db::cycle(connection, &cycle.id)?
+            };
+            db::upsert_cycle(connection, &updated)?;
+            Ok(updated)
+        })
     }
 
     /// Deletes the cycle; its tasks stay and leave the cycle.
     pub fn delete_cycle(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM cycle WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.edit_workspace(|connection| {
+            let deleted = connection.execute("DELETE FROM cycle WHERE id = ?1", [&id])?;
+            if deleted == 0 {
+                return Err(CoreError::not_found(&id));
+            }
+            Ok(())
+        })
     }
 
     pub fn modules(&self, project_id: String) -> Result<Vec<Module>, CoreError> {
@@ -479,46 +465,56 @@ impl ProjectStore {
     }
 
     pub fn create_module(&self, project_id: String, name: String, description: String) -> Result<Module, CoreError> {
-        let name = required_text(&name, "Module name")?;
-        let connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let module = Module {
-            id: db::new_id(),
-            sort_order: db::next_order(&connection, "module", &project_id)?,
-            project_id,
-            name,
-            description: description.trim().to_string(),
-        };
-        db::upsert_module(&connection, &module)?;
-        Ok(module)
+        self.edit_workspace(|connection| {
+            let name = required_text(&name, "Module name")?;
+            if !db::project_exists(connection, &project_id)? {
+                return Err(CoreError::not_found(&project_id));
+            }
+            let module = Module {
+                id: db::new_id(),
+                sort_order: db::next_order(connection, "module", &project_id)?,
+                project_id,
+                name,
+                description: description.trim().to_string(),
+            };
+            db::upsert_module(connection, &module)?;
+            Ok(module)
+        })
     }
 
     /// Saves a module's name and description.
     pub fn update_module(&self, module: Module) -> Result<Module, CoreError> {
-        let name = required_text(&module.name, "Module name")?;
-        let connection = self.connection();
-        let updated =
-            Module { name, description: module.description.trim().to_string(), ..db::module(&connection, &module.id)? };
-        db::upsert_module(&connection, &updated)?;
-        Ok(updated)
+        self.edit_workspace(|connection| {
+            let name = required_text(&module.name, "Module name")?;
+            let updated = Module {
+                name,
+                description: module.description.trim().to_string(),
+                ..db::module(connection, &module.id)?
+            };
+            db::upsert_module(connection, &updated)?;
+            Ok(updated)
+        })
     }
 
     /// Deletes the module; its tasks stay and leave the module.
     pub fn delete_module(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM module WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.edit_workspace(|connection| {
+            let deleted = connection.execute("DELETE FROM module WHERE id = ?1", [&id])?;
+            if deleted == 0 {
+                return Err(CoreError::not_found(&id));
+            }
+            Ok(())
+        })
     }
 
     /// Puts the task at `index` in `lane_id` (counted without the task itself); its status follows the lane.
     pub fn move_task(&self, id: String, lane_id: String, index: u32) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let moved = move_task(&transaction, &id, &lane_id, index)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let moved = match crate::replica::state(&transaction)? {
+            Some(state) => crate::replica::move_task(&transaction, state, &id, &lane_id, index)?,
+            None => move_task(&transaction, &id, &lane_id, index)?,
+        };
         transaction.commit()?;
         Ok(moved)
     }
@@ -526,23 +522,29 @@ impl ProjectStore {
     /// Moves the task to the top of the first lane with `status` in its project.
     pub fn set_task_status(&self, id: String, status: TaskStatus) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let task = db::task(&connection, &id)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = db::task(&transaction, &id)?;
         if task.status == status {
             return Ok(task);
         }
-        let lane = db::first_lane_with_status(&connection, &task.project_id, status)?
+        let lane = db::first_lane_with_status(&transaction, &task.project_id, status)?
             .ok_or_else(|| CoreError::invalid(format!("This project has no {} lane.", status.label())))?;
-        let transaction = connection.transaction()?;
-        let moved = move_task(&transaction, &id, &lane.id, 0)?;
+        let moved = match crate::replica::state(&transaction)? {
+            Some(state) => crate::replica::move_task(&transaction, state, &id, &lane.id, 0)?,
+            None => move_task(&transaction, &id, &lane.id, 0)?,
+        };
         transaction.commit()?;
         Ok(moved)
     }
 
     pub fn delete_task(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM task WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match crate::replica::state(&transaction)? {
+            Some(state) => crate::replica::delete_task(&transaction, state, &id)?,
+            None => delete_task_in(&transaction, &id)?,
         }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -553,41 +555,41 @@ impl ProjectStore {
 
     /// Pins a task, cycle, or module to the end of its project's pins. Pinning twice keeps one pin.
     pub fn pin_item(&self, kind: PinKind, item_id: String) -> Result<Pin, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        if let Some(pin) = db::pin_for_item(&transaction, kind, &item_id)? {
-            return Ok(pin);
-        }
-        let project_id = db::project_of_item(&transaction, kind, &item_id)?;
-        let sort_order =
-            db::pins(&transaction, Some(&project_id))?.iter().map(|pin| pin.sort_order + 1).max().unwrap_or(0);
-        let pin = Pin { id: db::new_id(), project_id, kind, item_id, sort_order };
-        db::upsert_pin(&transaction, &pin)?;
-        transaction.commit()?;
-        Ok(pin)
+        self.edit_workspace(|connection| {
+            if let Some(pin) = db::pin_for_item(connection, kind, &item_id)? {
+                return Ok(pin);
+            }
+            let project_id = db::project_of_item(connection, kind, &item_id)?;
+            let sort_order =
+                db::pins(connection, Some(&project_id))?.iter().map(|pin| pin.sort_order + 1).max().unwrap_or(0);
+            let pin = Pin { id: db::new_id(), project_id, kind, item_id, sort_order };
+            db::upsert_pin(connection, &pin)?;
+            Ok(pin)
+        })
     }
 
     pub fn unpin_item(&self, kind: PinKind, item_id: String) -> Result<(), CoreError> {
-        db::delete_pin_for_item(&self.connection(), kind, &item_id)?;
-        Ok(())
+        self.edit_workspace(|connection| {
+            db::delete_pin_for_item(connection, kind, &item_id)?;
+            Ok(())
+        })
     }
 
     /// Moves a pin to `index` among its project's pins and returns them in the new order.
     pub fn move_pin(&self, id: String, index: u32) -> Result<Vec<Pin>, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let all = db::pins(&transaction, None)?;
-        let pin = all.iter().find(|pin| pin.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
-        let mut order: Vec<String> = all
-            .iter()
-            .filter(|other| other.project_id == pin.project_id && other.id != id)
-            .map(|other| other.id.clone())
-            .collect();
-        order.insert((index as usize).min(order.len()), id);
-        db::set_pin_order(&transaction, &order)?;
-        let pins = db::pins(&transaction, Some(&pin.project_id))?;
-        transaction.commit()?;
-        Ok(pins)
+        self.edit_workspace(|connection| {
+            let all = db::pins(connection, None)?;
+            let pin = all.iter().find(|pin| pin.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
+            let mut order: Vec<String> = all
+                .iter()
+                .filter(|other| other.project_id == pin.project_id && other.id != id)
+                .map(|other| other.id.clone())
+                .collect();
+            order.insert((index as usize).min(order.len()), id);
+            db::set_pin_order(connection, &order)?;
+            let pins = db::pins(connection, Some(&pin.project_id))?;
+            Ok(pins)
+        })
     }
 
     /// Hides a task from the board, lists, and search without deleting it. Its pins go; its history
@@ -648,14 +650,183 @@ impl ProjectStore {
     }
 
     pub fn import_json(&self, json: String, mode: ImportMode) -> Result<ImportSummary, CoreError> {
-        transfer::import(&mut self.connection(), &json, mode)
+        let mut connection = self.connection();
+        if crate::replica::state(&connection)?.is_none() {
+            return transfer::import(&mut connection, &json, mode);
+        }
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = crate::replica::state(&tx)?.ok_or_else(|| CoreError::invalid("Workspace is not linked."))?;
+        let result = crate::replica::workspace_edit(&tx, |tx| {
+            if mode == ImportMode::Replace {
+                crate::replica::retain_recovery_copy(tx, &state)?;
+            }
+            transfer::import_linked(tx, &json, mode)
+        })?;
+        tx.commit()?;
+        Ok(result)
     }
 }
 
 impl ProjectStore {
+    pub(crate) fn edit_workspace<T>(
+        &self,
+        edit: impl FnOnce(&Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut connection = self.connection();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = crate::replica::workspace_edit(&tx, edit)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+pub(crate) fn update_project_in(connection: &Connection, project: Project) -> Result<Project, CoreError> {
+    let name = required_text(&project.name, "Project name")?;
+    let key = normalized_key(&project.key)?;
+    let saved = db::project(connection, &project.id)?;
+    if db::key_is_taken(connection, &key, &project.id)? {
+        return Err(CoreError::invalid(format!("Another project already uses the key {key}.")));
+    }
+    let updated = Project {
+        name,
+        key,
+        notes: project.notes,
+        // An empty icon is no icon: the app shows a dot, like Arc's spaces without one.
+        icon: project.icon.trim().to_string(),
+        color: if project.color.trim().is_empty() { saved.color.clone() } else { project.color },
+        theme_colors: normalized_theme_colors(&project.theme_colors)?,
+        theme_mode: project.theme_mode,
+        theme_intensity: project.theme_intensity.clamp(0, 100),
+        theme_grain: project.theme_grain.clamp(0, 100),
+        ..saved.clone()
+    };
+    crate::replica::save_project(connection, saved, &updated)?;
+    Ok(updated)
+}
+
+#[cfg(feature = "sync-server")]
+pub(crate) fn apply_synced_project(
+    connection: &Connection,
+    project: &Project,
+    lanes: &[Lane],
+    current: Option<&Project>,
+) -> Result<(), CoreError> {
+    let key = normalized_key(&project.key)?;
+    if key != project.key || db::key_is_taken(connection, &key, &project.id)? {
+        return Err(CoreError::invalid("The project key is not available."));
+    }
+    if required_text(&project.name, "Project name")? != project.name
+        || normalized_theme_colors(&project.theme_colors)? != project.theme_colors
+        || !(0..=100).contains(&project.theme_intensity)
+        || !(0..=100).contains(&project.theme_grain)
+    {
+        return Err(CoreError::invalid("The project contains invalid settings."));
+    }
+    if let Some(saved) = current {
+        if !lanes.is_empty() || project.sort_order != saved.sort_order || project.created_at != saved.created_at {
+            return Err(CoreError::invalid("A project edit cannot replace its lanes or position."));
+        }
+    } else if lanes.len() != db::DEFAULT_LANES.len()
+        || !db::DEFAULT_LANES
+            .iter()
+            .all(|(name, status)| lanes.iter().filter(|lane| lane.name == *name && lane.status == *status).count() == 1)
+        || lanes.iter().any(|lane| lane.project_id != project.id || db::lane(connection, &lane.id).is_ok())
+        || lanes.iter().map(|lane| &lane.id).collect::<std::collections::HashSet<_>>().len() != lanes.len()
+    {
+        return Err(CoreError::invalid("A new project needs its four unique default lanes."));
+    }
+    db::upsert_project(connection, project)?;
+    for lane in lanes {
+        db::upsert_lane(connection, lane)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn create_task_in(
+    connection: &Connection,
+    id: String,
+    lane_id: &str,
+    title: &str,
+    at_top: bool,
+) -> Result<TaskItem, CoreError> {
+    create_numbered_task(connection, id, lane_id, title, at_top, true)
+}
+
+pub(crate) fn create_numbered_task(
+    connection: &Connection,
+    id: String,
+    lane_id: &str,
+    title: &str,
+    at_top: bool,
+    assign_number: bool,
+) -> Result<TaskItem, CoreError> {
+    let title = required_text(title, "Task title")?;
+    let lane = db::lane(connection, lane_id)?;
+    let mut order = db::task_ids_in_lane(connection, &lane.id)?;
+    let task = TaskItem {
+        id,
+        number: if assign_number { db::take_task_number(connection, &lane.project_id)? } else { 0 },
+        project_id: lane.project_id,
+        lane_id: lane.id,
+        title,
+        notes: String::new(),
+        status: TaskStatus::Todo,
+        priority: Priority::NoPriority,
+        due_date: None,
+        sort_order: 0,
+        created_at: db::now_millis(),
+        completed_at: None,
+        label_ids: Vec::new(),
+        kind: TaskKind::Task,
+        cycle_id: None,
+        module_id: None,
+        archived_at: None,
+    }
+    .with_status(lane.status);
+    if at_top {
+        order.insert(0, task.id.clone());
+    } else {
+        order.push(task.id.clone());
+    }
+    db::upsert_task(connection, &task)?;
+    db::set_task_order(connection, &order)?;
+    record(connection, &task.id, "created", "", &lane.name)?;
+    db::task(connection, &task.id)
+}
+
+pub(crate) fn update_task_in(connection: &Connection, task: TaskItem) -> Result<TaskItem, CoreError> {
+    let title = required_text(&task.title, "Task title")?;
+    if let Some(due_date) = &task.due_date {
+        validate_date(due_date)?;
+    }
+    let saved = db::task(connection, &task.id)?;
+    if let Some(cycle_id) = &task.cycle_id
+        && db::cycle(connection, cycle_id)?.project_id != saved.project_id
+    {
+        return Err(CoreError::invalid("A task can only join a cycle of its own project."));
+    }
+    if let Some(module_id) = &task.module_id
+        && db::module(connection, module_id)?.project_id != saved.project_id
+    {
+        return Err(CoreError::invalid("A task can only join a module of its own project."));
+    }
+    let edited = TaskItem {
+        title,
+        notes: task.notes,
+        kind: task.kind,
+        priority: task.priority,
+        due_date: task.due_date,
+        cycle_id: task.cycle_id,
+        module_id: task.module_id,
+        ..saved.clone()
+    };
+    db::upsert_task(connection, &edited)?;
+    record_edits(connection, &saved, &edited)?;
+    Ok(edited)
 }
 
 /// Where a new lane goes unless told otherwise: Done lanes last, others in front of the first Done lane.
@@ -755,7 +926,14 @@ fn record_edits(connection: &Connection, saved: &TaskItem, edited: &TaskItem) ->
     Ok(())
 }
 
-fn move_task(connection: &Connection, id: &str, lane_id: &str, index: u32) -> Result<TaskItem, CoreError> {
+pub(crate) fn delete_task_in(connection: &Connection, id: &str) -> Result<(), CoreError> {
+    if connection.execute("DELETE FROM task WHERE id = ?1", [id])? == 0 {
+        return Err(CoreError::not_found(id));
+    }
+    Ok(())
+}
+
+pub(crate) fn move_task(connection: &Connection, id: &str, lane_id: &str, index: u32) -> Result<TaskItem, CoreError> {
     let task = db::task(connection, id)?;
     let lane = db::lane(connection, lane_id)?;
     if lane.project_id != task.project_id {
@@ -773,6 +951,28 @@ fn move_task(connection: &Connection, id: &str, lane_id: &str, index: u32) -> Re
         record(connection, id, "status", &old, &lane.name)?;
     }
     db::task(connection, id)
+}
+
+fn set_task_labels_in(connection: &Connection, task_id: &str, label_ids: &[String]) -> Result<TaskItem, CoreError> {
+    let task = db::task(connection, task_id)?;
+    for label_id in label_ids {
+        if db::label(connection, label_id)?.project_id != task.project_id {
+            return Err(CoreError::invalid("A task can only use labels from its own project."));
+        }
+    }
+    db::set_task_labels(connection, task_id, label_ids)?;
+    let updated = db::task(connection, task_id)?;
+    let names = |ids: &[String]| -> Result<String, CoreError> {
+        let mut names =
+            ids.iter().map(|id| db::label(connection, id).map(|label| label.name)).collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        Ok(names.join(", "))
+    };
+    let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
+    if before != after {
+        record(connection, task_id, "labels", &before, &after)?;
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
