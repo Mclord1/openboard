@@ -13,6 +13,15 @@ struct OpenBoardApp: App {
                 case .ready(let model):
                     ContentView(model: model)
                         .runsTestTools(model)
+                        #if TEST_TOOLS
+                        .task {
+                            guard let pilot = model.syncPilot else { return }
+                            while !Task.isCancelled {
+                                if await pilot.syncOnce() { model.reload(fromOutside: true) }
+                                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            }
+                        }
+                        #endif
                 case .failed(let message):
                     ContentUnavailableView(
                         "Can’t Open Your Data",

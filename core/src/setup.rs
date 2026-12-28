@@ -4,8 +4,6 @@
 //! The app lets two labels share a name, because people pick them from a menu. Agents name things, so
 //! here a name must point at one thing: repeats are refused. Every call saves all of it or none.
 
-use rusqlite::{Connection, TransactionBehavior};
-
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{Lane, Module, TaskLabel, TaskStatus, required_text};
@@ -159,17 +157,8 @@ pub(crate) struct LaneChange {
 }
 
 impl ProjectStore {
-    /// Runs `work` as one saved step: an error leaves the store as it was.
-    fn in_one_step<T>(&self, work: impl FnOnce(&Connection) -> Result<T, CoreError>) -> Result<T, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = work(&transaction)?;
-        transaction.commit()?;
-        Ok(result)
-    }
-
     pub(crate) fn add_modules(&self, project_id: &str, new: Vec<NewModule>) -> Result<Vec<Module>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let first = db::next_order(connection, "module", project_id)?;
             let mut added = Vec::with_capacity(new.len());
             for (offset, module) in new.into_iter().enumerate() {
@@ -194,7 +183,7 @@ impl ProjectStore {
         project_id: &str,
         changes: Vec<ModuleChange>,
     ) -> Result<Vec<Module>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let wanted: Vec<&str> = changes.iter().map(|change| change.module.as_str()).collect();
             let mut modules = find_each(&db::modules(connection, Some(project_id))?, &wanted)?;
             let mut new_names = Vec::new();
@@ -215,7 +204,7 @@ impl ProjectStore {
 
     /// Deletes modules by name. Their tasks stay and leave the module.
     pub(crate) fn remove_modules(&self, project_id: &str, names: &[String]) -> Result<Vec<Module>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
             let modules = find_each(&db::modules(connection, Some(project_id))?, &wanted)?;
             for module in &modules {
@@ -226,7 +215,7 @@ impl ProjectStore {
     }
 
     pub(crate) fn add_labels(&self, project_id: &str, new: Vec<NewLabel>) -> Result<Vec<TaskLabel>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let first = db::next_label_order(connection, project_id)?;
             let mut added = Vec::with_capacity(new.len());
             for (offset, label) in new.into_iter().enumerate() {
@@ -251,7 +240,7 @@ impl ProjectStore {
         project_id: &str,
         changes: Vec<LabelChange>,
     ) -> Result<Vec<TaskLabel>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let wanted: Vec<&str> = changes.iter().map(|change| change.label.as_str()).collect();
             let mut labels = find_each(&db::labels(connection, project_id)?, &wanted)?;
             let mut new_names = Vec::new();
@@ -272,7 +261,7 @@ impl ProjectStore {
 
     /// Deletes labels by name. Their tasks stay and lose the label.
     pub(crate) fn remove_labels(&self, project_id: &str, names: &[String]) -> Result<Vec<TaskLabel>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
             let labels = find_each(&db::labels(connection, project_id)?, &wanted)?;
             for label in &labels {
@@ -295,7 +284,7 @@ impl ProjectStore {
             return Err(CoreError::invalid("A project has a single backlog. Use todo, doing or done."));
         }
         refuse_misleading_name(&name, status)?;
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let lanes = db::lanes(connection, project_id)?;
             let index = match &place {
                 Some(place) => lane_index(&lanes, place)?,
@@ -315,7 +304,7 @@ impl ProjectStore {
     /// Renames a lane, changes what it means (every task in it follows), or moves it. Returns the
     /// lanes in board order.
     pub(crate) fn change_lane(&self, project_id: &str, change: LaneChange) -> Result<Vec<Lane>, CoreError> {
-        self.in_one_step(|connection| {
+        self.edit_workspace(|connection| {
             let before = db::lanes(connection, project_id)?;
             let mut lane = find_named(&before, &change.lane)?.clone();
             let mut new_names = Vec::new();

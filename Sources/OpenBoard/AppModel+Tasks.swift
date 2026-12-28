@@ -31,6 +31,19 @@ extension AppModel {
     /// Creates the task described by `draft`. Returns `false` and shows the error when the store refuses.
     @discardableResult
     func create(_ draft: TaskDraft) -> Bool {
+        if attempt({ try store.isSyncPilot() }) == true {
+            let fields = TaskFields(title: draft.title, notes: draft.notes, kind: draft.kind,
+                                    priority: draft.priority, dueDate: draft.dueDate)
+            guard attempt({
+                if draft.labelIDs.isEmpty, draft.moduleID == nil {
+                    return try store.syncPilotCreateTask(laneId: draft.laneID, atTop: newTasksGoOnTop, fields: fields)
+                }
+                return try store.createConfiguredTask(laneId: draft.laneID, atTop: newTasksGoOnTop, fields: fields,
+                                                      moduleId: draft.moduleID, labelIds: Array(draft.labelIDs))
+            }) != nil else { return false }
+            reloadTasks()
+            return true
+        }
         guard var task = attempt({ try store.createTask(laneId: draft.laneID, title: draft.title, atTop: newTasksGoOnTop) })
         else { return false }
         task.notes = draft.notes
@@ -57,6 +70,7 @@ extension AppModel {
         guard let id = draft.editingTaskID, let task = tasks.first(where: { $0.id == id }) else { return false }
         let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return false }
+        let linked = attempt({ try store.isSyncPilot() }) == true
         var edited = task
         edited.title = title
         edited.notes = draft.notes
@@ -64,7 +78,20 @@ extension AppModel {
         edited.priority = draft.priority
         edited.dueDate = draft.dueDate
         edited.moduleId = draft.moduleID
-        save(edited)
+        if linked && (draft.labelIDs != Set(task.labelIds) || draft.moduleID != task.moduleId
+                      || (draft.laneID != task.laneId && edited != task)) {
+            guard attempt({
+                try store.editConfiguredTask(task: edited, labelIds: Array(draft.labelIDs), laneId: draft.laneID)
+            }) != nil else { return false }
+            reloadTasks()
+            return true
+        }
+        if linked && draft.laneID != task.laneId {
+            guard attempt({ try store.moveTask(id: id, laneId: draft.laneID, index: 0) }) != nil else { return false }
+            reloadTasks()
+            return true
+        }
+        guard save(edited) != nil else { return false }
         if Set(task.labelIds) != draft.labelIDs {
             attempt { try store.setTaskLabels(taskId: id, labelIds: Array(draft.labelIDs)) }
         }
@@ -77,6 +104,17 @@ extension AppModel {
 
     @discardableResult
     func addTask(titled title: String, in lane: Lane) -> Bool {
+        if let moduleFilter, attempt({ try store.isSyncPilot() }) == true {
+            guard attempt({
+                try store.createConfiguredTask(
+                    laneId: lane.id, atTop: newTasksGoOnTop,
+                    fields: TaskFields(title: title, notes: "", kind: .task, priority: .noPriority, dueDate: nil),
+                    moduleId: moduleFilter, labelIds: []
+                )
+            }) != nil else { return false }
+            reloadTasks()
+            return true
+        }
         guard var task = attempt({ try store.createTask(laneId: lane.id, title: title, atTop: newTasksGoOnTop) })
         else { return false }
         if moduleFilter != nil {
@@ -138,13 +176,21 @@ extension AppModel {
         }
     }
 
-    func save(_ task: TaskItem) {
-        guard let index = tasks.firstIndex(where: { $0.id == task.id }),
-              tasks[index] != task,
-              !task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let saved = attempt({ try store.updateTask(task: task) })
-        else { return }
-        replaceLocally(saved, at: index)
+    @discardableResult
+    func save(_ task: TaskItem, textBase: TaskItem? = nil) -> TaskItem? {
+        guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return nil }
+        if tasks[index] == task { return tasks[index] }
+        guard !task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let saved = attempt {
+            #if TEST_TOOLS
+            if syncPilot?.linked == true, let textBase {
+                return try store.syncPilotUpdateDraft(draft: task, original: textBase)
+            }
+            #endif
+            return try store.updateTask(task: task)
+        }
+        if let saved { replaceLocally(saved, at: index) }
+        return saved
     }
 
     /// Marks a just-dropped task so its card skips the move animation while the board settles.

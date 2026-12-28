@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel,
+    Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, PinKind, Project, TaskChange, TaskItem, TaskLabel,
     normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
 };
 use crate::whiteboard::{self, BoardItem};
@@ -72,6 +72,20 @@ pub(crate) fn export_project(connection: &Connection, project_id: &str) -> Resul
     export_projects(connection, Some(project_id))
 }
 
+pub(crate) fn stable_workspace(connection: &Connection) -> Result<String, CoreError> {
+    stable_export(&export(connection)?)
+}
+
+pub(crate) fn stable_project(connection: &Connection, id: &str) -> Result<String, CoreError> {
+    stable_export(&export_project(connection, id)?)
+}
+
+fn stable_export(document: &str) -> Result<String, CoreError> {
+    let mut file: ExportFile = serde_json::from_str(document).map_err(|error| CoreError::import(error.to_string()))?;
+    file.exported_at = 0;
+    serde_json::to_string(&file).map_err(|error| CoreError::import(error.to_string()))
+}
+
 fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String, CoreError> {
     let keep = |id: &str| only.is_none_or(|only| only == id);
     let file = ExportFile {
@@ -96,13 +110,128 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
 }
 
 pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
+    let transaction = connection.transaction()?;
+    let result = import_into(&transaction, json, mode)?;
+    transaction.commit()?;
+    Ok(result)
+}
+
+/// Keep task identities and numbering stable when an import replaces existing project rows.
+pub(crate) fn import_linked(connection: &Connection, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
+    let mut file: ExportFile = serde_json::from_str(json)
+        .map_err(|error| CoreError::import(format!("This is not an OpenBoard export file ({error}).")))?;
+    normalize_linked_ids(&mut file);
+    validate(&file)?;
+    let mut counters = db::project_counters(connection)?;
+    let existing: std::collections::HashMap<_, _> =
+        db::all_tasks(connection)?.into_iter().map(|task| (task.id.clone(), task)).collect();
+    // Allocate in proposed number order so a server can preserve numbers from a current replica.
+    let mut tasks: Vec<_> = file.tasks.iter_mut().collect();
+    tasks.sort_by(|a, b| a.project_id.cmp(&b.project_id).then(a.number.cmp(&b.number)));
+    for task in tasks {
+        if let Some(saved) = existing.get(&task.id) {
+            if saved.project_id != task.project_id {
+                return Err(CoreError::import("An existing task cannot change projects through a linked import."));
+            }
+            task.number = saved.number;
+        } else {
+            let next = counters.entry(task.project_id.clone()).or_insert(1);
+            task.number = task.number.max(*next);
+            *next = task.number.checked_add(1).ok_or_else(|| CoreError::import("Task numbers are exhausted."))?;
+        }
+    }
+    let normalized = serde_json::to_string(&file).map_err(|error| CoreError::import(error.to_string()))?;
+    let summary = import_into(connection, &normalized, mode)?;
+    for (id, number) in counters {
+        connection
+            .execute("UPDATE project SET next_number=MAX(next_number,?2) WHERE id=?1", rusqlite::params![id, number])?;
+    }
+    Ok(summary)
+}
+
+// Older exports can contain namespaced string identities instead of UUIDs. Keep the mapping stable
+// across devices and repeated merge imports, and update relationships before writing any rows.
+fn normalize_linked_ids(file: &mut ExportFile) {
+    const NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x2699db42_a953_4fea_bfe5_02039e9a38e6);
+    let normalize = |kind: &str, id: &mut String| {
+        if uuid::Uuid::parse_str(id).is_err() {
+            *id = uuid::Uuid::new_v5(&NAMESPACE, format!("{kind}:{id}").as_bytes()).to_string();
+        }
+    };
+    for project in &mut file.projects {
+        normalize("project", &mut project.id);
+    }
+    for lane in &mut file.lanes {
+        normalize("lane", &mut lane.id);
+        normalize("project", &mut lane.project_id);
+    }
+    for label in &mut file.labels {
+        normalize("label", &mut label.id);
+        normalize("project", &mut label.project_id);
+    }
+    for cycle in &mut file.cycles {
+        normalize("cycle", &mut cycle.id);
+        normalize("project", &mut cycle.project_id);
+    }
+    for module in &mut file.modules {
+        normalize("module", &mut module.id);
+        normalize("project", &mut module.project_id);
+    }
+    for task in &mut file.tasks {
+        normalize("task", &mut task.id);
+        normalize("project", &mut task.project_id);
+        normalize("lane", &mut task.lane_id);
+        if let Some(id) = &mut task.cycle_id {
+            normalize("cycle", id);
+        }
+        if let Some(id) = &mut task.module_id {
+            normalize("module", id);
+        }
+        for id in &mut task.label_ids {
+            normalize("label", id);
+        }
+    }
+    for pin in &mut file.pins {
+        normalize("pin", &mut pin.id);
+        normalize("project", &mut pin.project_id);
+        let kind = match pin.kind {
+            PinKind::Task => "task",
+            PinKind::Cycle => "cycle",
+            PinKind::Module => "module",
+        };
+        normalize(kind, &mut pin.item_id);
+    }
+    for change in &mut file.history {
+        normalize("task", &mut change.task_id);
+    }
+    for item in &mut file.board_items {
+        normalize("board", &mut item.id);
+        normalize("project", &mut item.project_id);
+        for id in [&mut item.from_id, &mut item.to_id].into_iter().flatten() {
+            normalize("board", id);
+        }
+    }
+}
+
+#[cfg(feature = "sync-server")]
+pub(crate) fn workspace_identities(
+    connection: &Connection,
+) -> Result<std::collections::BTreeMap<&'static str, HashSet<String>>, CoreError> {
+    let mut result = std::collections::BTreeMap::new();
+    for (kind, table) in [("task", "task"), ("project", "project"), ("board", "board_item")] {
+        let mut query = connection.prepare(&format!("SELECT id FROM {table}"))?;
+        result.insert(kind, query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
+    }
+    Ok(result)
+}
+
+pub(crate) fn import_into(connection: &Connection, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
     let file: ExportFile = serde_json::from_str(json)
         .map_err(|error| CoreError::import(format!("This is not an OpenBoard export file ({error}).")))?;
     validate(&file)?;
 
-    let transaction = connection.transaction()?;
     if mode == ImportMode::Replace {
-        transaction.execute_batch(
+        connection.execute_batch(
             "DELETE FROM board_item; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
              DELETE FROM lane; DELETE FROM project;",
         )?;
@@ -110,7 +239,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     for (index, project) in file.projects.iter().enumerate() {
         let wanted = normalized_key(&project.key).unwrap_or_else(|_| suggested_key(&project.name));
         let placed = Project {
-            key: db::unique_key(&transaction, &wanted, &project.id)?,
+            key: db::unique_key(connection, &wanted, &project.id)?,
             // Version 8 files can mean no icon by an empty one; older ones never left it empty on purpose.
             icon: if file.version >= 8 {
                 project.icon.trim().to_string()
@@ -124,89 +253,88 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
             theme_grain: project.theme_grain.clamp(0, 100),
             ..project.clone()
         };
-        db::upsert_project(&transaction, &placed)?;
+        db::upsert_project(connection, &placed)?;
     }
     for lane in &file.lanes {
-        if !db::project_exists(&transaction, &lane.project_id)? {
+        if !db::project_exists(connection, &lane.project_id)? {
             return Err(CoreError::import(format!(
                 "Lane '{}' belongs to a project that is not in the file.",
                 lane.name
             )));
         }
-        db::upsert_lane(&transaction, lane)?;
+        db::upsert_lane(connection, lane)?;
     }
     for label in &file.labels {
-        if !db::project_exists(&transaction, &label.project_id)? {
+        if !db::project_exists(connection, &label.project_id)? {
             return Err(CoreError::import(format!(
                 "Label '{}' belongs to a project that is not in the file.",
                 label.name
             )));
         }
-        db::upsert_label(&transaction, label)?;
+        db::upsert_label(connection, label)?;
     }
     for cycle in &file.cycles {
-        if !db::project_exists(&transaction, &cycle.project_id)? {
+        if !db::project_exists(connection, &cycle.project_id)? {
             return Err(CoreError::import(format!(
                 "Cycle '{}' belongs to a project that is not in the file.",
                 cycle.name
             )));
         }
-        db::upsert_cycle(&transaction, cycle)?;
+        db::upsert_cycle(connection, cycle)?;
     }
     for module in &file.modules {
-        if !db::project_exists(&transaction, &module.project_id)? {
+        if !db::project_exists(connection, &module.project_id)? {
             return Err(CoreError::import(format!(
                 "Module '{}' belongs to a project that is not in the file.",
                 module.name
             )));
         }
-        db::upsert_module(&transaction, module)?;
+        db::upsert_module(connection, module)?;
     }
     for project in &file.projects {
-        if db::lanes(&transaction, &project.id)?.is_empty() {
-            db::insert_default_lanes(&transaction, &project.id)?;
+        if db::lanes(connection, &project.id)?.is_empty() {
+            db::insert_default_lanes(connection, &project.id)?;
         }
     }
 
     // Numbered tasks first, so tasks from older files get numbers above every number already in use.
     let (numbered, unnumbered): (Vec<&TaskItem>, Vec<&TaskItem>) = file.tasks.iter().partition(|t| t.number > 0);
     for task in &numbered {
-        place_task(&transaction, task, task.number)?;
+        place_task(connection, task, task.number)?;
     }
     let project_ids: HashSet<&str> = file.tasks.iter().map(|task| task.project_id.as_str()).collect();
     for project_id in &project_ids {
-        db::sync_next_number(&transaction, project_id)?;
+        db::sync_next_number(connection, project_id)?;
     }
     for task in &unnumbered {
-        let number = db::take_task_number(&transaction, &task.project_id)?;
-        place_task(&transaction, task, number)?;
+        let number = db::take_task_number(connection, &task.project_id)?;
+        place_task(connection, task, number)?;
     }
     // History of tasks in the file replaces what the store had for them.
     let with_history: HashSet<&str> = file.history.iter().map(|change| change.task_id.as_str()).collect();
     for task_id in &with_history {
-        if db::task(&transaction, task_id).is_ok() {
-            transaction.execute("DELETE FROM task_change WHERE task_id = ?1", [task_id])?;
+        if db::task(connection, task_id).is_ok() {
+            connection.execute("DELETE FROM task_change WHERE task_id = ?1", [task_id])?;
         }
     }
     for change in &file.history {
-        if with_history.contains(change.task_id.as_str()) && db::task(&transaction, &change.task_id).is_ok() {
-            db::record_change(&transaction, change)?;
+        if with_history.contains(change.task_id.as_str()) && db::task(connection, &change.task_id).is_ok() {
+            db::record_change(connection, change)?;
         }
     }
     // A pin whose item is missing or in another project is dropped, not an error. A pin for an item
     // that already has one replaces it.
     for pin in &file.pins {
-        if db::project_of_item(&transaction, pin.kind, &pin.item_id).is_ok_and(|project| project == pin.project_id) {
-            if let Some(existing) = db::pin_for_item(&transaction, pin.kind, &pin.item_id)?
+        if db::project_of_item(connection, pin.kind, &pin.item_id).is_ok_and(|project| project == pin.project_id) {
+            if let Some(existing) = db::pin_for_item(connection, pin.kind, &pin.item_id)?
                 && existing.id != pin.id
             {
-                db::delete_pin_for_item(&transaction, pin.kind, &pin.item_id)?;
+                db::delete_pin_for_item(connection, pin.kind, &pin.item_id)?;
             }
-            db::upsert_pin(&transaction, pin)?;
+            db::upsert_pin(connection, pin)?;
         }
     }
-    let (board_items, dropped_board_items) = whiteboard::import_items(&transaction, &file.board_items)?;
-    transaction.commit()?;
+    let (board_items, dropped_board_items) = whiteboard::import_items(connection, &file.board_items)?;
 
     Ok(ImportSummary {
         projects: file.projects.len() as u32,

@@ -69,6 +69,12 @@ final class AppModel {
     let store: ProjectStore
     let storePath: String
     let defaults: UserDefaults
+    #if TEST_TOOLS
+    let syncPilot: SyncSignIn?
+    var syncConflict: SyncSignIn.Conflict? {
+        didSet { if syncConflict != nil { opened(.syncConflict) } }
+    }
+    #endif
 
     private(set) var projects: [Project] = []
     /// Lanes of the selected project, backlog first.
@@ -220,6 +226,13 @@ final class AppModel {
         self.store = store
         self.storePath = storePath
         self.defaults = defaults
+        #if TEST_TOOLS
+        if Launch.isTest, let origin = SyncSignIn.testOrigin {
+            syncPilot = SyncSignIn(origin: origin, storePath: storePath, store: store)
+        } else {
+            syncPilot = nil
+        }
+        #endif
         projects = attempt { try store.projects(includeArchived: false) } ?? []
         lastSpaceID = defaults.string(forKey: SettingKey.lastProjectID)
         if defaults.choice(SettingKey.launchPage, default: LaunchPage.lastProject) == .lastProject,
@@ -312,7 +325,12 @@ final class AppModel {
     }
 
     func identifier(of task: TaskItem) -> String {
-        "\(project(of: task)?.key ?? "")-\(task.number)"
+        if task.number == 0 { return "Pending sync" }
+        return "\(project(of: task)?.key ?? "")-\(task.number)"
+    }
+
+    func taskReference(of task: TaskItem) -> String {
+        task.number == 0 ? "task:\(task.id)" : identifier(of: task)
     }
 
     func lanes(forProject projectID: String) -> [Lane] {
@@ -560,6 +578,9 @@ final class AppModel {
         case search, newTask, themeEditor, iconEditor, manageProjects, archive, projectSettings
         case projectDeletion, laneRename, laneDeletion, taskDeletion, moduleEditor, newModule, projectList
         case boardRemoval
+        #if TEST_TOOLS
+        case syncConflict
+        #endif
     }
 
     @ObservationIgnored private var isClosingPresentations = false
@@ -585,6 +606,9 @@ final class AppModel {
         if kept != .newModule { isCreatingModule = false }
         if kept != .projectList { isShowingProjectList = false }
         if kept != .boardRemoval { boardRemoval = nil }
+        #if TEST_TOOLS
+        if kept != .syncConflict { syncConflict = nil }
+        #endif
     }
 
     /// Runs a store call. A failure is shown to the user (`errorMessage`) and returns nil, so callers
